@@ -10,7 +10,7 @@ from datetime import timedelta
 from typing import Final
 
 DOMAIN: Final = "socialschools"
-VERSION: Final = "0.2.2"  # keep equal to manifest.json "version" (checked by a test)
+VERSION: Final = "0.3.0"  # keep equal to manifest.json "version" (checked by a test)
 USER_AGENT: Final = f"HomeAssistant-SocialSchools/{VERSION}"
 
 # --- OpenID Connect / native app flow -------------------------------------------------------
@@ -146,3 +146,36 @@ FIELD_POST_ID: Final = "post_id"
 FIELD_PERSON: Final = "persoon"
 FIELD_READ: Final = "gelezen"
 SIGNAL_LOCAL_UPDATE: Final = "socialschools_local_update_{entry_id}"
+
+# --- Photos of a post (0.3.0) ----------------------------------------------------------------
+# A photo is fetched only when a dashboard asks for it (the HTTP view), from the media address
+# the post carries (``fullPath``), without the bearer token, and kept in memory only.  That
+# address never leaves the integration: not in attributes, logs, errors or diagnostics.
+MEDIA_KIND_IMAGE: Final = "image"
+MEDIA_KIND_OTHER: Final = "other"
+IMAGE_EXTENSIONS: Final = frozenset({"jpg", "jpeg", "png", "gif", "webp"})
+MAX_MEDIA_URL_LENGTH: Final = 8192  # characters; a longer media address is refused
+MAX_MEDIA_BYTES: Final = 25 * 1_048_576  # 25 MiB per download; more → MediaTooLarge
+MAX_MEDIA_REDIRECTS: Final = 3  # redirects followed (each target checked like the first)
+MEDIA_TIMEOUT: Final = 60  # seconds for one download, redirects and body included
+# Host names that never belong to a public storage service (with "localhost", one label
+# without a dot, IP addresses and anything that is not a plain DNS name).
+LOCAL_HOST_SUFFIXES: Final = (".localhost", ".local", ".lan", ".internal", ".home", ".home.arpa")
+# Sizes of the photos the HTTP view serves: name → longest side in pixels (never enlarged).
+MEDIA_SIZES: Final = {"klein": 480, "groot": 1920}
+JPEG_QUALITY: Final = 82
+MAX_IMAGE_PIXELS: Final = 60_000_000  # a larger image is refused (decompression bomb)
+MAX_PASSTHROUGH_BYTES: Final = 8 * 1_048_576  # an unreadable image is passed on up to this size
+# In-memory cache of resized photos, per entry: least recently used out first.
+MEDIA_CACHE_MAX_BYTES: Final = 48 * 1_048_576
+MEDIA_CACHE_MAX_ITEMS: Final = 200
+MAX_CONCURRENT_DOWNLOADS: Final = 3  # per entry
+REFRESHED_POSTS_KEPT: Final = 20  # media lists of posts fetched again after an expired address
+MEDIA_URL_PREFIX: Final = "/api/socialschools/media"
+# The dashboard card draws only paths that match this pattern (and at most this long).
+PHOTO_PATH_PATTERN: Final = r"^/api/socialschools/media/[A-Za-z0-9_\-/]{1,160}$"
+MAX_PHOTO_PATH_LENGTH: Final = 185
+MEDIA_CACHE_CONTROL: Final = "private, max-age=3600"
+ATTR_PHOTOS: Final = "fotos"
+ATTR_PHOTO_NAME: Final = "naam"
+ATTR_PHOTO_PATH: Final = "pad"

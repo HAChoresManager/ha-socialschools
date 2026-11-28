@@ -34,8 +34,12 @@ PURE_MODULES = (
     "textutil",
     "reading",
     "children",
+    "media",
 )
 ALLOWED_THIRD_PARTY = frozenset({"aiohttp", "yarl", "multidict"})
+# HA-free, but not a protocol module: it imports Pillow, and only inside a function, so it
+# loads (and passes photos on unchanged) where Pillow is missing.  The probe never loads it.
+IMAGE_MODULES = ("images",)
 PYTHON_312 = Path("/usr/bin/python3.12")
 SUBPROCESS_TIMEOUT = 120  # seconds
 
@@ -222,3 +226,59 @@ def test_login_does_not_import_tokens() -> None:
         if imported.level == 0:
             assert imported.module is not None
             assert not imported.module.endswith("tokens"), imported.lineno
+
+
+# --- images.py: HA-free, Pillow on first use only -----------------------------------------
+
+
+@pytest.mark.parametrize("module", IMAGE_MODULES)
+def test_image_module_is_ha_free_and_imports_pillow_lazily(module: str) -> None:
+    """``images`` imports no Home Assistant, reaches pure siblings only and Pillow only lazily.
+
+    A module-level ``import PIL`` would make the integration fail where Pillow is missing;
+    inside the function it only falls back to passing the original on.
+    """
+    tree = parse(module)
+    top_level = {id(node) for node in tree.body if isinstance(node, ast.Import | ast.ImportFrom)}
+    pillow_imports = 0
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Import | ast.ImportFrom):
+            continue
+        if isinstance(node, ast.ImportFrom) and node.level:
+            assert node.level == 1, node.lineno
+            assert node.module in PURE_MODULES, (node.lineno, node.module)
+            continue
+        names = (
+            [alias.name for alias in node.names]
+            if isinstance(node, ast.Import)
+            else [node.module or ""]
+        )
+        for name in names:
+            top = name.partition(".")[0]
+            assert top not in {"homeassistant", "custom_components"}, node.lineno
+            if top == "PIL":
+                pillow_imports += 1
+                assert id(node) not in top_level, f"line {node.lineno}: Pillow at module level"
+            else:
+                assert top in sys.stdlib_module_names, (node.lineno, top)
+    assert pillow_imports == 1
+
+
+def test_image_module_loads_without_pillow_and_homeassistant(tmp_path: Path) -> None:
+    """With Pillow and Home Assistant both refused, ``images`` still loads and passes photos on."""
+    refusing = 'if name.partition(".")[0] in {"homeassistant", "PIL"}:'
+    script = PROBE_LOADER.replace(
+        'if name == "homeassistant" or name.startswith("homeassistant."):', refusing
+    )
+    assert refusing in script
+    script += (
+        "images = sys.modules['ss_probe.images']\n"
+        "result = images.make_variants(b'\\xff\\xd8\\xffdata', 'image/jpeg')\n"
+        "assert {name: image.data for name, image in result.items()} == "
+        "{'klein': b'\\xff\\xd8\\xffdata', 'groot': b'\\xff\\xd8\\xffdata'}, result\n"
+        "assert 'PIL' not in sys.modules\n"
+    )
+    command = [sys.executable, "-I", "-c", script, str(PACKAGE_DIR), *IMAGE_MODULES]
+    result = run(command, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""

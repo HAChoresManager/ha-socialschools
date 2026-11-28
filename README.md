@@ -15,13 +15,18 @@ automatiseringen willen gebruiken.
   *event*-entiteit die afgaat bij elk nieuw bericht.
 - **Schoolagenda** – per school een agenda-entiteit (`calendar`) met de activiteiten van zeven
   dagen terug tot een instelbaar aantal dagen vooruit, inclusief hele-dag-activiteiten.
-- **Alleen lezen** – de integratie doet uitsluitend vier soorten GET-aanvragen (account,
-  berichtenfeed, één bericht, agenda). Ze verstuurt niets, markeert niets als gelezen en raakt
-  geen gesprekken, inbox, leesbevestigingen of statistieken aan.
+- **Foto's** (vanaf 0.3.0) – de foto's bij een bericht verschijnen direct op je dashboard. Home
+  Assistant haalt een foto pas op als een dashboard erom vraagt, verkleint hem, haalt de
+  metadata eruit en houdt hem alleen in het geheugen (zie [Foto's in je dashboard](#fotos-in-je-dashboard)).
+- **Alleen lezen** – de integratie doet uitsluitend vier soorten GET-aanvragen naar de API
+  (account, berichtenfeed, één bericht, agenda), en voor een foto één GET naar het adres waar
+  Social Schools die foto bewaart. Ze verstuurt niets, markeert niets als gelezen en raakt geen
+  gesprekken, inbox, leesbevestigingen of statistieken aan.
 
 Niet inbegrepen: gesprekken en de inbox, leesbevestigingen, reacties plaatsen, absentie melden,
-oudergesprekken inplannen, foto's downloaden. Alleen rollen van het type *ouder* worden gebruikt;
-een school waar je bijvoorbeeld als medewerker bent aangemeld, verschijnt niet.
+oudergesprekken inplannen, andere bijlagen dan foto's openen (een PDF blijft een bestandsnaam).
+Alleen rollen van het type *ouder* worden gebruikt; een school waar je bijvoorbeeld als
+medewerker bent aangemeld, verschijnt niet.
 
 ## Onofficieel – lees dit eerst
 
@@ -45,7 +50,8 @@ PKCE-codewisseling) en gebruikt daarna dezelfde API als de app. Dat betekent:
 | `.storage/core.config_entries` | de titel van de configuratie (je weergavenaam bij Social Schools), e-mailadres, profiel-id, de client-id en het **refresh token** waarmee nieuwe toegangstokens worden gehaald | je **wachtwoord**: dat wordt alleen tijdens het instellen gebruikt en nooit bewaard of gelogd |
 | `.storage/socialschools.<entry_id>` | per school de ids van de al geziene berichten en één tijdstempel (voor de detectie van nieuwe berichten), en per bericht-id de `person`-entiteiten die het gelezen hebben | geen berichten, titels of namen |
 | `.storage/core.restore_state` | zoals bij elke event-entiteit: het laatste event (met titel en korte tekst), zodat het een herstart overleeft | |
-| recorder-database | de toestanden en de meeste attributen van de entiteiten | de attributen `tekst`, `berichten`, `bijlagen` en `tekst_kort` (zie [Privacy](#privacy)) |
+| recorder-database | de toestanden en de meeste attributen van de entiteiten | de attributen `tekst`, `berichten`, `bijlagen`, `fotos` en `tekst_kort` (zie [Privacy](#privacy)) |
+| geheugen van Home Assistant | verkleinde foto's die een dashboard heeft opgevraagd (hooguit 48 MiB en 200 afbeeldingen per configuratie; de oudste gaan er als eerste uit) | niets op schijf, niet in de recorder en niet in back-ups; bij herladen, herstarten of verwijderen is het weg |
 
 Het refresh token geeft toegang tot je Social Schools-account. Bescherm de map `.storage` (en
 back-ups daarvan) zoals je dat met andere wachtwoorden zou doen. Bij *Integratie verwijderen*
@@ -143,7 +149,8 @@ is), ingekort tot 255 tekens; `unknown` als er geen berichten zijn.
 | `geplaatst` | tijdstip van plaatsing (ISO 8601, Nederlandse tijd) |
 | `tekst` | de tekst van het bericht als platte tekst, maximaal 2000 tekens |
 | `afgekapt` | `true` als `tekst` is ingekort |
-| `bijlagen` | lijst met de bestandsnamen van de bijlagen (max. 20 namen van elk max. 120 tekens; worden alle attributen samen groter dan ongeveer 12 kB JSON, dan vallen de laatste namen weg) |
+| `bijlagen` | lijst met de bestandsnamen van alle bijlagen, ook die van de foto's (max. 20 namen van elk max. 120 tekens; worden alle attributen samen groter dan ongeveer 12 kB JSON, dan vallen de laatste namen weg) |
+| `fotos` | lijst met de foto's: per foto `naam` (de bestandsnaam, ingekort zoals in `bijlagen`) en `pad` (het pad waarop Home Assistant de foto geeft, zonder maat; zie [Foto's in je dashboard](#fotos-in-je-dashboard)). Max. 20; altijd aanwezig, leeg als het bericht geen foto's heeft. Worden de attributen te groot, dan vallen eerst de namen in `bijlagen` weg en daarna foto's vanaf het eind |
 | `reacties` | aantal reacties |
 
 ### `sensor.…_berichten`
@@ -214,6 +221,7 @@ het nieuwste bericht. Toestand: de titel (max. 255 tekens).
 | `tekst` | de volledige tekst als platte tekst, maximaal 8000 tekens (korter als alle attributen samen anders groter worden dan ongeveer 12 kB) |
 | `afgekapt` | `true` als `tekst` is ingekort |
 | `bijlagen` | bestandsnamen van de bijlagen |
+| `fotos` | de foto's van het bericht, als bij het laatste bericht (ook van een geopend bericht dat niet meer in de feed staat) |
 | `gelezen_door`, `nog_lezen` | als in `berichten` |
 
 Staat het bericht in de feed, dan komt de tekst uit de feed en kost openen **geen verzoek**: de
@@ -223,7 +231,68 @@ feedtekst ingekort lijkt (hij eindigt op `…` of `...`), wordt opgehaald met he
 als de app (`GET communityposts/<id>`); de laatste 20 opgehaalde berichten blijven in het
 geheugen, zodat opnieuw openen geen verzoek kost. Openen markeert niets als gelezen: laat je
 dashboard daarvoor `socialschools.markeer_gelezen` aanroepen. Mislukt het ophalen, dan blijft het
-vorige bericht staan en meldt de actie een fout.
+vorige bericht staan en meldt de actie een fout. Worden de attributen te groot, dan wordt eerst de
+tekst korter, dan vallen namen uit `bijlagen` weg en pas daarna foto's.
+
+## Foto's in je dashboard
+
+De sensoren *Laatste bericht* en *Geopend bericht* hebben het attribuut `fotos`:
+
+```yaml
+fotos:
+  - naam: IMG_2031.jpeg
+    pad: /api/socialschools/media/01JABCDEFGHJKMNPQRSTVWXYZ0/1234/4682/0
+  - naam: IMG_2032.jpeg
+    pad: /api/socialschools/media/01JABCDEFGHJKMNPQRSTVWXYZ0/1234/4682/1
+```
+
+Een dashboardkaart zet er `/klein` (langste zijde hooguit 480 pixels) of `/groot` (hooguit 1920
+pixels) achter en vraagt de foto aan Home Assistant:
+
+```text
+GET /api/socialschools/media/{entry_id}/{school_id}/{post_id}/{index}/{klein|groot}
+```
+
+- **Aanmelden is verplicht.** Een `<img>` kan geen token meesturen; de kaart laat Home Assistant
+  het pad daarom eerst ondertekenen met de websocket-opdracht `auth/sign_path` (bijvoorbeeld
+  `expires: 3600`) en gebruikt het ondertekende pad als `src`. Een handtekening geldt voor precies
+  dat ene pad: niet voor een andere foto en niet voor de andere maat. Een gewone aanmelding met
+  een bearer-token werkt ook.
+- `index` is de plek van de foto in de lijst met bijlagen (`media[]`) zoals Social Schools die
+  geeft. Het pad bestaat alleen uit letters, cijfers, `_`, `-` en `/`, heeft geen query en is
+  hooguit 185 tekens lang.
+- Home Assistant haalt de foto op bij Social Schools wanneer de gevraagde maat nog niet in het
+  geheugen staat, verkleint hem naar beide maten tegelijk (één download voor `klein` en
+  `groot` samen), zet hem rechtop volgens de EXIF-gegevens en haalt alle metadata eruit (geen
+  EXIF, dus ook geen GPS-positie). Het resultaat is JPEG; een PNG met doorzichtigheid blijft PNG,
+  van een GIF komt het eerste beeld. JPEG, PNG, GIF en WebP worden herkend aan hun eerste bytes;
+  andere bestanden (zoals HEIC of PDF) staan niet in `fotos`.
+- Het antwoord heeft `Cache-Control: private, max-age=3600`: de browser van je tablet bewaart de
+  foto een uur.
+- Per configuratie lopen hooguit drie downloads tegelijk; twee verzoeken voor dezelfde foto delen
+  één download. Een foto is hooguit 25 MiB; een beeld van meer dan 60 megapixel wordt geweigerd.
+- Het adres bij Social Schools is ondertekend en verloopt na een tijd. Weigert Social Schools
+  het (401, 403, 404 of 410), dan haalt de integratie het bericht één keer opnieuw op
+  (`GET communityposts/<id>`, hetzelfde leesverzoek als bij `open_bericht`) en probeert ze het
+  nieuwe adres. Dat opnieuw opgehaalde bericht geldt een minuut voor alle foto's ervan, zodat
+  een pagina met foto's hooguit één extra verzoek kost.
+- Verdwijnt een foto uit een bericht, of komt er een andere foto op zijn plek, dan geeft Home
+  Assistant hem niet meer, ook niet uit het geheugen: de cache herkent het bestand (naam en
+  opslagplek), niet alleen de plek in de lijst.
+
+| Antwoord | Betekenis |
+|---|---|
+| `200` | de foto |
+| `401` | niet aangemeld, of de handtekening hoort bij een ander pad of is verlopen |
+| `404` | onbekende configuratie, school, bericht, plek of maat; geen foto op die plek; of een adres dat de integratie niet mag gebruiken |
+| `413` | de foto is groter dan 25 MiB |
+| `415` | het bestand is geen JPEG, PNG, GIF of WebP |
+| `502` | Social Schools gaf de foto niet (storing, time-out, of het adres bleef geweigerd) |
+
+Foutantwoorden hebben een lege body. Let op: Home Assistant behandelt elke `401` als een mislukte
+aanmelding. Het logt een waarschuwing, maakt een melding *Login attempt failed* en kan het
+IP-adres van een tablet blokkeren als `ip_ban_enabled` en `login_attempts_threshold` zijn
+ingesteld. Laat een kaart dus een nieuw ondertekend pad vragen voordat het oude verloopt.
 
 ## Gelezen per persoon
 
@@ -397,7 +466,11 @@ actions:
   moment bezig is, zodat een zojuist geroteerd refresh token niet verloren gaat.
 - Diagnostische gegevens (*apparaat → Diagnostische gegevens downloaden*) bevatten tijdstippen,
   aantallen, school-id's en de status van de laatste ophaalronde, maar geen berichten, namen,
-  e-mailadres of tokens.
+  e-mailadres of tokens. Van de foto's staan er alleen aantallen in: afbeeldingen en bytes in het
+  geheugen, gelukte en mislukte downloads.
+- Kan een foto niet worden opgehaald, dan krijgt alleen die foto een foutantwoord (zie
+  [Foto's in je dashboard](#fotos-in-je-dashboard)); de rest van de integratie merkt er niets
+  van. Een volgende vraag van het dashboard probeert het opnieuw.
 
 ## De probe: `scripts/probe.py`
 
@@ -438,7 +511,7 @@ veldnamen. Bij een fout drukt het script alleen de naam van de fout en een opges
 af en stopt het met exitcode 1. `python scripts/probe.py --check` controleert alleen of de
 protocolmodules zonder Home Assistant laden (dat gebruikt de testsuite).
 
-Twee onderzoeksopties voegen een blok toe aan de uitvoer, ook zonder inhoud:
+Drie onderzoeksopties voegen een blok toe aan de uitvoer, ook zonder inhoud:
 
 - `--agenda-vorm`: per agenda-item van de komende 60 dagen alleen `allDay` en de ruwe `start` en
   `end` met hun tijdzone (`Z`, een offset of geen).
@@ -447,6 +520,25 @@ Twee onderzoeksopties voegen een blok toe aan de uitvoer, ook zonder inhoud:
   groepen van een kind voorkomt en bij hoeveel berichten, of een groepsnaam gelijk is aan een
   communitynaam, en of `yearClass` gelijk is aan een communitynaam. Geen namen van kinderen of
   groepen en geen id's.
+- `--media-vorm` (0.3.0): hoeveel berichten in de feed media hebben en hoeveel media-items er
+  zijn, de veldnamen en waardetypen van het eerste media-item, en voor de eerste foto: het schema
+  en alleen de hostnaam van `fullPath`, de namen van de queryparameters (zonder waarden), hoeveel
+  minuten het adres nog geldig is als een parameter een eindtijd lijkt (`se`, `Expires`,
+  `X-Amz-Expires`, `exp`), of de regels van de integratie het adres toestaan, de uitkomst van één
+  GET zonder token en zonder cookies (statuscode, `Content-Type`, aantal bytes tot 25 MiB en het
+  type volgens de eerste bytes) en of het detail van het bericht een ander `fullPath` geeft. Geen
+  bestandsnamen, titels of adressen:
+
+  ```text
+  Media-vorm: 4 van 20 berichten met media, 9 media-items
+  Velden van het eerste media-item (media[0]): fileName (str), fullPath (str), id (int)
+  Schema en host van fullPath: https, opslag.example.net
+  Queryparameters (alleen namen): se, sig, sp, sr, sv
+  Nog geldig (minuten): 59 (volgens se)
+  Toegestaan door de regels van de integratie: ja
+  GET zonder Authorization en cookies: status 200, Content-Type application/octet-stream, 482113 bytes, type volgens de eerste bytes: jpeg
+  Ander fullPath in het detail (communityposts/{id}): ja
+  ```
 
 Heb je de repository niet lokaal (bijvoorbeeld omdat je via HACS installeert en geen git hebt),
 dan haalt een wegwerpcontainer haar op, draait de probe en ruim je daarna alles op:
@@ -455,9 +547,12 @@ dan haalt een wegwerpcontainer haar op, draait de probe en ruim je daarna alles 
 mkdir -p ~/ss-probe
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v ~/ss-probe:/w alpine/git clone --depth 1 https://github.com/HAChoresManager/ha-socialschools.git /w
 cd ~/ss-probe && docker run --rm -it --network host -v "$PWD":/w -w /w python:3.12-slim \
-  sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check aiohttp && python scripts/probe.py --kinderen-vorm"
+  sh -c "pip install -q --root-user-action=ignore --disable-pip-version-check aiohttp && python scripts/probe.py --media-vorm"
 cd ~ && rm -rf ~/ss-probe
 ```
+
+Vervang `--media-vorm` door `--agenda-vorm` of `--kinderen-vorm` (of zet ze achter elkaar) voor
+de andere onderzoeken.
 
 Wat de uitkomst betekent:
 
@@ -474,9 +569,9 @@ Wat de uitkomst betekent:
 - "Gelezen" is alleen administratie in Home Assistant en gaat nooit naar Social Schools. De
   `url` in de attributen opent het bericht in de officiële webapp; wat die webapp dan registreert
   (zoals bij gewoon gebruik van de app), valt buiten deze integratie.
-- De attributen `tekst` en `bijlagen` van *Geopend bericht* gaan, net als bij het laatste bericht,
-  niet in de recorder-database. Diagnostische gegevens tonen van lezers en kinderen alleen het
-  aantal.
+- De attributen `tekst`, `bijlagen` en `fotos` van *Geopend bericht* gaan, net als bij het laatste
+  bericht, niet in de recorder-database. Diagnostische gegevens tonen van lezers en kinderen
+  alleen het aantal.
 - De voornamen van je kinderen uit het account komen, net als namen uit de optie *Kinderen en
   groepen*, alleen in de attributen `kinderen`; ze worden niet in `.storage` bewaard en niet
   gelogd. Waar `kinderen` in de recorder komt (het event en *Geopend bericht*), staat ook de
@@ -486,8 +581,8 @@ Wat de uitkomst betekent:
   entry-id genoemd. Foutmeldingen bevatten alleen de soort fout en de HTTP-status. Home Assistant
   zelf noemt in zijn meldingen over het instellen van een integratie de titel van de configuratie
   (je weergavenaam), zoals bij elke integratie.
-- De attributen `tekst` (laatste bericht), `berichten` (de lijst), `bijlagen` en `tekst_kort`
-  (van het event) worden **niet in de recorder-database** opgeslagen; ze bestaan alleen in de
+- De attributen `tekst` (laatste bericht), `berichten` (de lijst), `bijlagen`, `fotos` en
+  `tekst_kort` (van het event) worden **niet in de recorder-database** opgeslagen; ze bestaan alleen in de
   actuele toestand (en het laatste event, inclusief `tekst_kort`, in `core.restore_state`). De
   toestand zelf (de titel), `auteur`, `groep`, `geplaatst`, `post_id`, `reacties` en de overige
   attributen van het event (`titel`, `groep`, `auteur`, `geplaatst`, `post_id`) worden wel in de
@@ -496,8 +591,26 @@ Wat de uitkomst betekent:
   [recorder-configuratie](https://www.home-assistant.io/integrations/recorder/#configure-filter).
 - Diagnostische gegevens bevatten geen inhoud en geen namen; e-mailadres, profiel-id, titel van
   de configuratie en tokens zijn daarin weggelakt.
+- **Foto's.** Een foto wordt alleen opgehaald als een dashboard erom vraagt, en gaat via Home
+  Assistant naar dat dashboard: je tablet praat nooit zelf met Social Schools. De integratie
+  haalt hem op bij het adres dat Social Schools bij het bericht geeft (`fullPath`, meestal een
+  opslagdienst die het adres zelf ondertekent), met alleen de eigen `User-Agent`: zonder token,
+  zonder cookies en zonder schoolgegevens. Dat adres verlaat de integratie nooit: het staat niet
+  in attributen, logregels, foutmeldingen, diagnostiek of het antwoord aan de browser; het
+  dashboard krijgt alleen het pad van Home Assistant. De foto wordt verkleind en zonder metadata
+  doorgegeven (geen EXIF, dus geen GPS-positie of cameragegevens; geen ICC-profiel of
+  commentaar) en staat alleen in het geheugen: niet op schijf, niet in de recorder en niet in
+  back-ups. Kan Pillow (dat bij Home Assistant hoort) een foto niet lezen, dan gaat het origineel
+  van hooguit 8 MiB ongewijzigd door, mét zijn metadata.
+- **Wie het dashboard mag zien, ziet de foto's.** Elke gebruiker die in Home Assistant is
+  aangemeld (en elk ondertekend pad, zolang het geldig is) kan de foto's van de berichten
+  opvragen, net als de berichtteksten in de attributen.
 - De integratie praat uitsluitend met `login.socialschools.eu` en `api.socialschools.eu` over
-  HTTPS en volgt geen redirects naar andere hosts.
+  HTTPS en volgt daar geen redirects; voor een foto daarnaast met de host in `fullPath` (in de
+  praktijk `media.socialschools.eu`, gezien op 28 november 2026), alleen
+  over HTTPS op de standaardpoort, alleen als dat een gewone openbare hostnaam is (geen
+  IP-adres, `localhost` of lokale naam als `.local`, `.lan`, `.internal`, `.home` of
+  `.home.arpa`), en hooguit drie redirects die elk aan dezelfde regels moeten voldoen.
 
 ## Beperkingen
 
@@ -510,7 +623,11 @@ Wat de uitkomst betekent:
   uur per account en één accountaanvraag bij het opstarten en daarna één per dag (voor de
   kinderen en hun groepen). Bij het minimum van 10 minuten zijn
   het 7 aanvragen per uur per school. Berichtdetails worden standaard niet opgehaald, ook niet
-  door `open_bericht` voor een bericht dat in de feed staat.
+  door `open_bericht` voor een bericht dat in de feed staat. Foto's kosten geen API-aanvragen,
+  behalve één detailverzoek als het adres van een foto verlopen is (dat detail geldt dan een
+  minuut lang ook voor de andere foto's van hetzelfde bericht).
+- Foto's: JPEG, PNG, GIF en WebP tot 25 MiB en 60 megapixel. Andere bijlagen (PDF, Word, HEIC)
+  verschijnen alleen als naam in `bijlagen`.
 - Alleen **ouderrollen**; andere rollen worden overgeslagen.
 - Eén Social Schools-account per configuratie; meerdere accounts zijn meerdere configuraties.
 - Nederlandse en Engelse vertalingen; de attribuutnamen zijn altijd Nederlands.
@@ -526,10 +643,12 @@ pytest tests/test_probe.py -q             # of één bestand
 ruff check .
 ```
 
-- `const.py`, `errors.py`, `payload.py`, `login.py`, `tokens.py`, `client.py`, `models.py` en
-  `textutil.py` in `custom_components/socialschools` zijn "pure" modules zonder Home
-  Assistant-afhankelijkheid (alleen de standaardbibliotheek, `aiohttp`, `yarl` en `multidict`) en
-  draaien ook op Python 3.12; `scripts/probe.py` laadt ze via een stand-in pakket.
+- `const.py`, `errors.py`, `payload.py`, `login.py`, `tokens.py`, `client.py`, `models.py`,
+  `textutil.py`, `reading.py`, `children.py` en `media.py` in `custom_components/socialschools`
+  zijn "pure" modules zonder Home Assistant-afhankelijkheid (alleen de standaardbibliotheek,
+  `aiohttp`, `yarl` en `multidict`) en draaien ook op Python 3.12; `scripts/probe.py` laadt ze via
+  een stand-in pakket. `images.py` (verkleinen) is ook vrij van Home Assistant en importeert Pillow
+  pas bij gebruik.
 - De tests gebruiken uitsluitend synthetische gegevens; alles wat op een geheim lijkt draagt de
   marker `private-`, zodat lekken in foutmeldingen opvallen. HTTP wordt afgevangen met
   `aioclient_mock` of een lokale `aiohttp`-testserver; er gaat niets naar buiten.

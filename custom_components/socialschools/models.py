@@ -9,15 +9,23 @@ messages or log lines.  Every text they produce can be encoded as UTF-8.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
 import logging
 import re
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo
 
-from .const import ROLE_TYPE_PARENT, SCHOOL_TIMEZONE
+from .const import (
+    IMAGE_EXTENSIONS,
+    MEDIA_KIND_IMAGE,
+    MEDIA_KIND_OTHER,
+    ROLE_TYPE_PARENT,
+    SCHOOL_TIMEZONE,
+)
 from .errors import ApiError
+from .media import is_allowed_media_url
 from .textutil import collapse_whitespace, html_to_text
 
 _LOGGER = logging.getLogger(__name__)
@@ -36,6 +44,8 @@ _MIN_YEAR = 1900
 _MAX_YEAR = 9000
 """Years outside this window are rejected: no school date lives there, and near the edges of
 the datetime range a timezone conversion or a day of arithmetic raises OverflowError."""
+_EXTENSION_RE = re.compile(r"[A-Za-z0-9]{1,5}", re.ASCII)
+"""A usable file extension: one to five letters and digits (not digits only)."""
 
 
 @dataclass(frozen=True)
@@ -57,6 +67,22 @@ class Account:
 
 
 @dataclass(frozen=True)
+class Media:
+    """One item of a post's ``media[]``: where it is there, its file name, address and kind.
+
+    ``url`` is the ``fullPath`` of the item when the media rules accept it
+    (``media.check_media_url``: https, standard port, a public host name), else ``""``.
+    It is used only to fetch the photo; it never shows in repr() and never leaves the
+    integration.
+    """
+
+    index: int  # the place of the item in the API's media[]: the index of the HTTP view
+    name: str  # fileName, whitespace-collapsed
+    url: str = field(repr=False)  # fullPath, or "" when missing or refused
+    kind: str  # MEDIA_KIND_IMAGE ("image") or MEDIA_KIND_OTHER ("other")
+
+
+@dataclass(frozen=True)
 class Post:
     """One feed post with its body as plain text."""
 
@@ -69,6 +95,7 @@ class Post:
     comments_count: int
     attachments: tuple[str, ...]  # media[].fileName only
     community_ids: tuple[int, ...] = ()  # communities[].id, in order
+    media: tuple[Media, ...] = ()  # media[] items with a file name, in API order
 
 
 @dataclass(frozen=True)
@@ -149,6 +176,70 @@ def _names(value: Any, key: str, *, unique: bool) -> tuple[str, ...]:
             if name and not (unique and name in names):
                 names.append(name)
     return tuple(names)
+
+
+def _extension(name: str) -> str | None:
+    """Return the lower-case extension of a file name, or None when it has no usable one.
+
+    The extension follows the last dot of the last path segment, after a non-empty
+    stem; one to five letters and digits that are not all digits (``foto.2026.11``
+    has none).
+    """
+    stem, dot, extension = name.rsplit("/", 1)[-1].rpartition(".")
+    if not dot or not stem or not _EXTENSION_RE.fullmatch(extension) or extension.isdigit():
+        return None
+    return extension.lower()
+
+
+def _url_path(value: str) -> str:
+    """Return the decoded path of an address, or ``""`` when it cannot be split."""
+    try:
+        return unquote(urlsplit(value).path)
+    except ValueError:
+        return ""
+
+
+def media_kind(name: str, full_path: Any) -> str:
+    """Return ``"image"`` for a photo by its file name, else ``"other"``.
+
+    A name ending in ``.jpg``, ``.jpeg``, ``.png``, ``.gif`` or ``.webp`` (any case)
+    is a photo.  Only a name without a usable extension falls back to the extension
+    of the path of ``full_path``; a name with another extension (``brief.pdf``) is not
+    a photo, whatever its address.
+    """
+    extension = _extension(name)
+    if extension is None and isinstance(full_path, str):
+        extension = _extension(_url_path(full_path))
+    return MEDIA_KIND_IMAGE if extension in IMAGE_EXTENSIONS else MEDIA_KIND_OTHER
+
+
+def _media(value: Any) -> tuple[Media, ...]:
+    """Collect the media items with a file name, keeping their place in ``media[]``.
+
+    Items that are not objects or have no ``fileName`` are skipped, like the
+    attachment names; the others keep their API index, so the HTTP view and the
+    ``fotos`` paths address the same item.  An address that is missing or refused by
+    the media rules becomes ``""``.
+    """
+    items: list[Media] = []
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            if not isinstance(item, Mapping):
+                continue
+            name = _as_text(item.get("fileName"))
+            if not name:
+                continue
+            full_path = item.get("fullPath")
+            address = full_path.strip() if isinstance(full_path, str) else ""
+            items.append(
+                Media(
+                    index=index,
+                    name=name,
+                    url=address if address and is_allowed_media_url(address) else "",
+                    kind=media_kind(name, full_path),
+                )
+            )
+    return tuple(items)
 
 
 def _community_ids(value: Any) -> tuple[int, ...]:
@@ -271,6 +362,7 @@ def parse_post(data: Mapping[str, Any]) -> Post:
         comments_count=_as_int(data.get("commentsCount")) or 0,
         attachments=_names(data.get("media"), "fileName", unique=False),
         community_ids=_community_ids(data.get("communities")),
+        media=_media(data.get("media")),
     )
 
 

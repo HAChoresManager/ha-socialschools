@@ -7,6 +7,53 @@ en dit project volgt [Semantic Versioning](https://semver.org/lang/nl/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
+### Toegevoegd
+
+- Foto's uit schoolberichten op je dashboard. De sensoren *Laatste bericht* en *Geopend bericht*
+  hebben het attribuut `fotos`: per foto `naam` (de bestandsnaam) en `pad`, bijvoorbeeld
+  `/api/socialschools/media/<entry_id>/<school_id>/<post_id>/0`. Een dashboard zet er `/klein`
+  (langste zijde hooguit 480 pixels) of `/groot` (hooguit 1920 pixels) achter en vraagt de foto
+  aan Home Assistant, met een pad dat Home Assistant ondertekent (`auth/sign_path`) of met een
+  gewone aanmelding. De lijst is er altijd, ook leeg; daaraan ziet een dashboard dat de
+  integratie foto's kan geven.
+- Home Assistant haalt een foto pas op als een dashboard erom vraagt, verkleint hem naar beide
+  maten in één keer, zet hem rechtop volgens de EXIF-gegevens en haalt alle metadata eruit (geen
+  EXIF en dus geen GPS-positie, geen ICC-profiel, geen commentaar). Het resultaat is JPEG; een PNG
+  met doorzichtigheid blijft PNG; van een GIF komt het eerste beeld. De foto's staan alleen in het
+  geheugen (hooguit 48 MiB en 200 afbeeldingen per configuratie), niet op schijf en niet in de
+  recorder. Hooguit drie downloads tegelijk; twee verzoeken voor dezelfde foto delen één download.
+- Is het ondertekende adres van een foto bij Social Schools verlopen, dan haalt de integratie het
+  bericht één keer opnieuw op (`GET communityposts/<id>`, een bestaand leesverzoek) en gebruikt ze
+  het nieuwe adres; dat opnieuw opgehaalde bericht geldt een minuut voor alle foto's ervan.
+- Verdwijnt een foto uit een bericht (of komt er een andere op zijn plek), dan geeft Home
+  Assistant hem niet meer, ook niet uit het geheugen: de cache herkent het bestand, niet alleen de
+  plek.
+- `scripts/probe.py --media-vorm`: hoeveel berichten media hebben, de veldnamen en typen van het
+  eerste media-item, en voor de eerste foto het schema en de hostnaam van het adres, de namen van
+  de queryparameters, hoe lang het adres nog geldig is, of de regels van de integratie het
+  toestaan, de uitkomst van één GET zonder token en cookies, en of het detail van het bericht een
+  ander adres geeft. Geen bestandsnamen, titels of adressen.
+- Diagnostische gegevens tonen van de foto's alleen aantallen: afbeeldingen en bytes in het
+  geheugen, gelukte en mislukte downloads.
+
+### Gewijzigd
+
+- Het besluit "alleen bestandsnamen, nooit `fullPath`" is vervangen: de integratie gebruikt
+  `fullPath` om een foto zelf op te halen en via Home Assistant door te geven. Dat adres verlaat de
+  integratie nooit: het staat niet in attributen, logregels, foutmeldingen, diagnostiek of het
+  antwoord aan de browser. Een foto wordt opgehaald zonder token, zonder cookies (met een eigen
+  sessie zonder cookiepot, want de gedeelde sessie van Home Assistant bewaart cookies) en zonder
+  schoolgegevens, alleen over HTTPS op de standaardpoort naar een gewone openbare hostnaam, met
+  hooguit drie gecontroleerde redirects, tot 25 MiB en 60 megapixel.
+- `manifest.json` heeft `"dependencies": ["http"]` (voor de view van de foto's). Pillow, dat bij
+  Home Assistant hoort, wordt pas bij gebruik geladen en staat niet in `requirements`; zonder
+  Pillow gaat een foto tot 8 MiB ongewijzigd door.
+- `bijlagen` en `berichten` zijn ongewijzigd; `bijlagen` noemt nog steeds alle bestandsnamen, ook
+  die van de foto's. Worden de attributen te groot, dan vallen eerst namen uit `bijlagen` weg en
+  daarna foto's.
+
 ## [0.2.2] - 2026-11-08
 
 ### Toegevoegd

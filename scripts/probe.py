@@ -30,6 +30,17 @@ Two opt-in investigations add a section after the normal output:
   child equals a community name, and whether ``yearClass`` equals a community name
   (exactly, and ignoring case and spacing).  Only types, key names, yes/no answers and
   counts: no names of children or groups, no ids.
+
+A third one, ``--media-vorm`` (0.3.0), describes the photos of the posts: how many
+posts carry media and how many items there are, the field names and value types of
+the first item, and for the first item whose name looks like a photo the scheme and
+the host name of its ``fullPath`` (no path, no query), the names of its query
+parameters (no values), how many minutes it stays valid when a parameter looks like an
+end time (``se``, ``Expires``, ``X-Amz-Expires``, ``exp``), whether the integration's
+rules accept it, the outcome of one GET without ``Authorization`` header and without
+cookies (status, ``Content-Type``, number of bytes read up to 25 MiB, the type by the
+first bytes) and whether the detail of the post (``communityposts/{id}``) gives another
+``fullPath``.  No file names, no titles, no addresses.
 """
 
 from __future__ import annotations
@@ -51,7 +62,17 @@ import aiohttp
 
 PACKAGE_NAME = "ss_probe"
 PACKAGE_DIR = Path(__file__).resolve().parents[1] / "custom_components" / "socialschools"
-MODULE_NAMES = ("const", "errors", "payload", "textutil", "models", "login", "tokens", "client")
+MODULE_NAMES = (
+    "const",
+    "errors",
+    "payload",
+    "textutil",
+    "media",
+    "models",
+    "login",
+    "tokens",
+    "client",
+)
 MAX_MESSAGE_LENGTH = 200
 
 _URL_RE = re.compile(r"[a-z][a-z0-9+.-]*://\S+", re.IGNORECASE)
@@ -63,6 +84,14 @@ _COMMUNITY_KEY_RE = re.compile(r"communit|group|klas|class", re.IGNORECASE)
 _DIGITS_RE = re.compile(r"[0-9]{1,20}")
 AGENDA_WINDOW = timedelta(days=60)
 MAX_FIELD_DEPTH = 3
+MEDIA_GET_TIMEOUT = 60  # seconds for the one GET of --media-vorm
+EXPIRY_PARAMETERS = ("se", "expires", "x-amz-expires", "exp")
+"""Query parameters that look like the end time of a signed address (compared in lower case)."""
+_HOST_RE = re.compile(r"[a-z0-9.-]{1,253}")
+_PARAMETER_NAME_RE = re.compile(r"[A-Za-z0-9._~-]{1,64}")
+_MEDIA_TYPE_RE = re.compile(r"[a-z0-9.+-]{1,64}/[a-z0-9.+-]{1,64}")
+_EPOCH_RE = re.compile(r"[0-9]{9,11}")
+_AMZ_DATE_FORMAT = "%Y%m%dT%H%M%SZ"
 
 
 def load_modules() -> dict[str, types.ModuleType]:
@@ -397,6 +426,257 @@ def describe_child_groups(connections: list[Any], roles: list[Any], posts: list[
     print(f"yearClass gelijk zonder verschil in hoofdletters en spaties: {answer(loose, total)}")
 
 
+# --- --media-vorm ---------------------------------------------------------------------------
+
+
+def media_counts(posts: list[Any]) -> tuple[int, int]:
+    """Return how many posts carry at least one media item, and how many items there are."""
+    lists = [as_list(post.get("media")) for post in posts if isinstance(post, Mapping)]
+    return sum(1 for items in lists if items), sum(len(items) for items in lists)
+
+
+def first_media_item(posts: list[Any]) -> Any:
+    """Return ``media[0]`` of the first post that has media, else None."""
+    for post in posts:
+        items = as_list(post.get("media")) if isinstance(post, Mapping) else []
+        if items:
+            return items[0]
+    return None
+
+
+def first_photo(posts: list[Any], models: types.ModuleType) -> tuple[Mapping[str, Any], int] | None:
+    """Return the first post with a media item whose name looks like a photo, and its index.
+
+    "Looks like a photo" is the rule of the integration (``models.media_kind``): the
+    extension of the name, or of the path of ``fullPath`` when the name has none.
+    """
+    for post in posts:
+        if not isinstance(post, Mapping):
+            continue
+        for index, item in enumerate(as_list(post.get("media"))):
+            name = item.get("fileName") if isinstance(item, Mapping) else None
+            if (
+                isinstance(name, str)
+                and name.strip()
+                and models.media_kind(name.strip(), item.get("fullPath")) == "image"
+            ):
+                return post, index
+    return None
+
+
+def safe_host(host: str) -> str:
+    """Return a host name for printing, or a placeholder when it holds unusual characters."""
+    return host if _HOST_RE.fullmatch(host) else "<ongewone host>"
+
+
+def safe_parameter_name(name: str) -> str:
+    """Return a query parameter name for printing, or a placeholder."""
+    return name if _PARAMETER_NAME_RE.fullmatch(name) else "<ongewone naam>"
+
+
+def safe_media_type(value: str) -> str:
+    """Return the media type of a Content-Type header (without parameters), or a placeholder."""
+    media_type = value.split(";", 1)[0].strip().lower()
+    if not media_type:
+        return "(geen)"
+    return media_type if _MEDIA_TYPE_RE.fullmatch(media_type) else "<ongewoon type>"
+
+
+def parse_moment(value: str) -> datetime | None:
+    """Return an end time given as Unix seconds or as ISO 8601 (a date alone counts as UTC midnight)."""
+    text = value.strip()
+    if _EPOCH_RE.fullmatch(text):
+        return datetime.fromtimestamp(int(text), UTC)
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+def expiry_minutes(query: Mapping[str, str], now: datetime) -> tuple[int, str] | None:
+    """Return how many minutes a signed address stays valid, and the parameter that says so.
+
+    ``se`` (Azure), ``Expires`` (S3, CloudFront) and ``exp`` hold an end time;
+    ``X-Amz-Expires`` holds seconds counted from ``X-Amz-Date``.  None when no such
+    parameter is there or it cannot be read.  The value itself is never printed.
+    """
+    lowered = {str(key).lower(): str(value) for key, value in query.items()}
+    for name in EXPIRY_PARAMETERS:
+        if name not in lowered:
+            continue
+        end: datetime | None
+        if name == "x-amz-expires":
+            seconds, signed_at = lowered[name].strip(), lowered.get("x-amz-date", "")
+            try:
+                start = datetime.strptime(signed_at, _AMZ_DATE_FORMAT).replace(tzinfo=UTC)
+            except ValueError:
+                return None
+            if not seconds.isdigit() or len(seconds) > 9:
+                return None
+            end = start + timedelta(seconds=int(seconds))
+        else:
+            end = parse_moment(lowered[name])
+        if end is None:
+            return None
+        return int((end - now).total_seconds() // 60), name
+    return None
+
+
+def describe_media_shape(posts: list[Any]) -> bool:
+    """Print the counts and the field names and types of the first media item.
+
+    Returns False when the feed has no media at all.
+    """
+    with_media, items = media_counts(posts)
+    print(f"Media-vorm: {with_media} van {len(posts)} berichten met media, {items} media-items")
+    first = first_media_item(posts)
+    if first is None:
+        print("Velden en typen van media[0]: geen media in de feed")
+        return False
+    if isinstance(first, Mapping):
+        print_field_tree(first, "het eerste media-item (media[0])")
+    else:
+        print(f"Vorm van het eerste media-item (media[0]): {type_name(first)}")
+    return True
+
+
+def describe_photo_address(
+    value: Any, *, media: types.ModuleType, errors: types.ModuleType, now: datetime
+) -> Any:
+    """Print the scheme, host, parameter names and remaining minutes of a photo address.
+
+    Returns the address as the integration would request it, or None when its rules
+    refuse it (then nothing is requested).  Never prints the path or a query value.
+    """
+    if not isinstance(value, str) or not value.strip():
+        print(f"Schema en host van fullPath: geen fullPath ({type_name(value)})")
+        return None
+    try:
+        parsed = media.parse_media_url(value.strip())
+    except errors.MediaNotAllowed:
+        print("Schema en host van fullPath: onbekend (geen geldig adres)")
+        return None
+    host = (parsed.raw_host or "").lower()
+    shown_host = safe_host(host) if host else "(geen)"
+    print(f"Schema en host van fullPath: {parsed.scheme or '(geen)'}, {shown_host}")
+    names = sorted({safe_parameter_name(str(name)) for name in parsed.query})
+    print(f"Queryparameters (alleen namen): {', '.join(names) or 'geen'}")
+    expiry = expiry_minutes(parsed.query, now)
+    if expiry is None:
+        print("Nog geldig (minuten): onbekend (geen se, Expires, X-Amz-Expires of exp)")
+    else:
+        print(f"Nog geldig (minuten): {expiry[0]} (volgens {expiry[1]})")
+    try:
+        allowed = media.check_media_url(value.strip())
+    except errors.MediaNotAllowed:
+        allowed = None
+    print(f"Toegestaan door de regels van de integratie: {ja_nee(allowed is not None)}")
+    return allowed
+
+
+async def async_probe_photo_get(
+    session: aiohttp.ClientSession,
+    address: Any,
+    *,
+    media: types.ModuleType,
+    errors: types.ModuleType,
+    limit: int,
+) -> None:
+    """Send the one GET the integration would send (no token, no cookies) and describe the answer."""
+    label = "GET zonder Authorization en cookies"
+    try:
+        async with asyncio.timeout(MEDIA_GET_TIMEOUT):
+            answer = await media.async_get_media_once(
+                session, address, max_bytes=limit, read_any_status=True
+            )
+    except (aiohttp.ClientError, TimeoutError) as err:
+        print(f"{label}: mislukt ({type(err).__name__})")
+        return
+    body = answer.body or b""
+    size = f"meer dan {limit // 1_048_576} MiB" if answer.too_large else f"{len(body)} bytes"
+    kind = media.IMAGE_TYPE_NAMES.get(media.sniff_image_type(body), "anders")
+    print(
+        f"{label}: status {answer.status}, Content-Type {safe_media_type(answer.content_type)}, "
+        f"{size}, type volgens de eerste bytes: {kind}"
+    )
+    if answer.status in media.REDIRECT_STATUSES:
+        target = None
+        if answer.location:
+            try:
+                target = media.check_media_url(address.join(media.parse_media_url(answer.location)))
+            except (errors.MediaNotAllowed, ValueError):
+                target = None  # the integration would not go there
+        allowed = ja_nee(target is not None)
+        print(f"Doorverwijzing naar een adres dat de integratie toestaat: {allowed}")
+
+
+async def async_compare_detail_media(
+    api: Any, school_id: int, post: Mapping[str, Any], index: int, errors: types.ModuleType
+) -> None:
+    """Fetch the detail of ``post`` and tell whether item ``index`` has another ``fullPath``."""
+    label = "Ander fullPath in het detail (communityposts/{id})"
+    post_id = post.get("id")
+    if not isinstance(post_id, int) or isinstance(post_id, bool):
+        print(f"{label}: onbekend (bericht zonder geldig id)")
+        return
+    try:
+        detail = await api.async_get_post(school_id, post_id)
+    except errors.SocialSchoolsError as err:
+        print(f"{label}: onbekend ({type(err).__name__})")
+        return
+    feed_items = as_list(post.get("media"))
+    detail_items = as_list(detail.get("media")) if isinstance(detail, Mapping) else []
+    if index >= len(detail_items) or not isinstance(detail_items[index], Mapping):
+        print(f"{label}: onbekend (geen media-item op dezelfde plek)")
+        return
+    feed_path = feed_items[index].get("fullPath")
+    detail_path = detail_items[index].get("fullPath")
+    if not isinstance(detail_path, str):
+        print(f"{label}: onbekend (geen fullPath in het detail)")
+        return
+    print(f"{label}: {ja_nee(detail_path != feed_path)}")
+
+
+async def async_describe_media(
+    api: Any,
+    school_id: int,
+    posts: list[Any],
+    *,
+    models: types.ModuleType,
+    media: types.ModuleType,
+    errors: types.ModuleType,
+    limit: int,
+    now: datetime | None = None,
+    photo_session: aiohttp.ClientSession | None = None,
+) -> None:
+    """Print the shape of the media of the feed and test the first photo (``--media-vorm``)."""
+    if not describe_media_shape(posts):
+        return
+    found = first_photo(posts, models)
+    if found is None:
+        print("Eerste foto: geen media-item waarvan de naam op een foto lijkt")
+        return
+    post, index = found
+    address = describe_photo_address(
+        post["media"][index].get("fullPath"),
+        media=media,
+        errors=errors,
+        now=now or datetime.now(UTC),
+    )
+    if address is None:
+        print("GET zonder Authorization en cookies: overgeslagen (adres buiten de regels)")
+    elif photo_session is not None:
+        await async_probe_photo_get(photo_session, address, media=media, errors=errors, limit=limit)
+    else:
+        # A session without cookie jar: the GET carries no cookies, as in the integration.
+        async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as own_session:
+            await async_probe_photo_get(
+                own_session, address, media=media, errors=errors, limit=limit
+            )
+    await async_compare_detail_media(api, school_id, post, index, errors)
+
+
 async def async_compare_detail(api: Any, school_id: int, post: Mapping[str, Any]) -> None:
     """Fetch the detail of ``post`` and compare the body lengths (lengths only, never content)."""
     post_id = post.get("id")
@@ -420,6 +700,10 @@ async def async_probe_api(
     parent_role: int,
     agenda_vorm: bool = False,
     kinderen_vorm: bool = False,
+    media_vorm: bool = False,
+    media: types.ModuleType | None = None,
+    errors: types.ModuleType | None = None,
+    media_limit: int = 0,
 ) -> None:
     """Run the four whitelisted GET calls for the first parent school and describe the shapes."""
     raw_account = await api.async_get_current_account()
@@ -451,6 +735,17 @@ async def async_probe_api(
     if kinderen_vorm:
         posts = feed.get("values") if isinstance(feed, Mapping) else None
         describe_children(raw_account, posts if isinstance(posts, list) else [], parent_role)
+    if media_vorm and media is not None and errors is not None:
+        posts = feed.get("values") if isinstance(feed, Mapping) else None
+        await async_describe_media(
+            api,
+            school_id,
+            posts if isinstance(posts, list) else [],
+            models=models,
+            media=media,
+            errors=errors,
+            limit=media_limit,
+        )
 
 
 async def async_check_refresh(manager: Any, error_type: type[Exception]) -> None:
@@ -474,6 +769,7 @@ async def async_probe(
     *,
     agenda_vorm: bool = False,
     kinderen_vorm: bool = False,
+    media_vorm: bool = False,
 ) -> None:
     """Sign in, exchange the code, refresh once and exercise the read-only API."""
     const = modules["const"]
@@ -508,6 +804,10 @@ async def async_probe(
             parent_role=const.ROLE_TYPE_PARENT,
             agenda_vorm=agenda_vorm,
             kinderen_vorm=kinderen_vorm,
+            media_vorm=media_vorm,
+            media=modules["media"],
+            errors=modules["errors"],
+            media_limit=const.MAX_MEDIA_BYTES,
         )
 
 
@@ -537,6 +837,14 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             "groups and whether those match the communities of the feed"
         ),
     )
+    parser.add_argument(
+        "--media-vorm",
+        action="store_true",
+        help=(
+            "also describe the media of the posts and test the first photo address with one "
+            "GET without token or cookies (shapes only: no file names, no addresses)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -555,6 +863,7 @@ def main(argv: list[str] | None = None) -> int:
                 getpass.getpass("Wachtwoord: "),
                 agenda_vorm=args.agenda_vorm,
                 kinderen_vorm=args.kinderen_vorm,
+                media_vorm=args.media_vorm,
             )
         )
     except (Exception, KeyboardInterrupt) as err:

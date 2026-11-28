@@ -34,3 +34,27 @@ class ApiError(SocialSchoolsError):
 
 class RequestNotAllowed(SocialSchoolsError):
     """A request outside the read-only whitelist was attempted (programming error)."""
+
+
+class MediaError(SocialSchoolsError):
+    """A photo of a post could not be served; messages never contain its address or host."""
+
+
+class MediaNotAllowed(MediaError):
+    """The media address breaks the rules (https only, standard port, a public host name)."""
+
+
+class MediaExpired(MediaError):
+    """The storage service answered 401, 403, 404 or 410: the signed address expired or was revoked."""
+
+
+class MediaUnavailable(MediaError):
+    """Timeout, network error, 5xx, too many redirects or any other unexpected answer."""
+
+
+class MediaTooLarge(MediaError):
+    """The photo is larger than the download limit."""
+
+
+class MediaNotAnImage(MediaError):
+    """The bytes are not a JPEG, PNG, GIF or WebP image (by their first bytes), or cannot be used."""

@@ -3,10 +3,11 @@
   "name": "Social Schools",
   "codeowners": ["@HAChoresManager"],
   "config_flow": true,
+  "dependencies": ["http"],
   "documentation": "https://github.com/HAChoresManager/ha-socialschools",
   "integration_type": "hub",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/HAChoresManager/ha-socialschools/issues",
   "requirements": [],
-  "version": "0.2.2"
+  "version": "0.3.0"
 }
