@@ -18,13 +18,16 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from custom_components.socialschools import models as models_module
+from custom_components.socialschools.const import MEDIA_KIND_IMAGE, MEDIA_KIND_OTHER
 from custom_components.socialschools.errors import ApiError
 from custom_components.socialschools.models import (
     Account,
     ConnectedChild,
+    Media,
     Post,
     School,
     SchoolEvent,
+    media_kind,
     parse_account,
     parse_connected_children,
     parse_datetime,
@@ -539,6 +542,11 @@ def test_parse_post_full() -> None:
         comments_count=3,
         attachments=("foto.jpg", "brief .pdf", "foto.jpg"),
         community_ids=(1, 2, 3, 4, 5),
+        media=(
+            Media(0, "foto.jpg", "https://cdn.example.test/private-path/1", MEDIA_KIND_IMAGE),
+            Media(2, "brief .pdf", "", MEDIA_KIND_OTHER),
+            Media(3, "foto.jpg", "https://cdn.example.test/private-path/4", MEDIA_KIND_IMAGE),
+        ),
     )
     assert post.created.tzinfo is UTC
     assert "private-" not in repr(post)
@@ -1448,3 +1456,135 @@ def test_models_are_frozen() -> None:
     event = parse_event(event_json(), tz=TZ)
     with pytest.raises(FrozenInstanceError):
         event.title = "y"  # type: ignore[misc]
+
+
+# --- media (0.3.0) --------------------------------------------------------------------------
+
+SIGNED = "https://cdn.example.test/private-signed/{}?sv=2026&se=2026-11-04T11%3A00%3A00Z&sig=private%2Bsig"
+
+
+def test_parse_post_media_keeps_the_api_index() -> None:
+    """Photos and other files in API order; nameless or non-object items are skipped.
+
+    Every item keeps its place in ``media[]`` (the index of the HTTP view), so the
+    skipped items do not shift the ones after them.  An item without a usable
+    address stays, with ``url == ""``.
+    """
+    post = parse_post(
+        post_json(
+            media=[
+                {"id": 1, "fileName": "IMG_2031.JPEG", "fullPath": SIGNED.format("a.jpeg")},
+                {"id": 2, "fileName": "brief.pdf", "fullPath": SIGNED.format("brief.pdf")},
+                {"id": 3, "fullPath": SIGNED.format("zonder-naam.jpg")},
+                "private-not-an-object",
+                {"id": 5, "fileName": "scan", "fullPath": SIGNED.format("scan.PNG")},
+                {"id": 6, "fileName": "foto.webp"},
+                {"id": 7, "fileName": "notulen", "fullPath": SIGNED.format("notulen.docx")},
+                {"id": 8, "fileName": "klas.GIF", "fullPath": "http://cdn.example.test/klas.gif"},
+                {"id": 9, "fileName": 42, "fullPath": SIGNED.format("getal.jpg")},
+            ]
+        )
+    )
+    assert [(item.index, item.name, item.kind, bool(item.url)) for item in post.media] == [
+        (0, "IMG_2031.JPEG", MEDIA_KIND_IMAGE, True),
+        (1, "brief.pdf", MEDIA_KIND_OTHER, True),
+        (4, "scan", MEDIA_KIND_IMAGE, True),
+        (5, "foto.webp", MEDIA_KIND_IMAGE, False),
+        (6, "notulen", MEDIA_KIND_OTHER, True),
+        (7, "klas.GIF", MEDIA_KIND_IMAGE, False),
+    ]
+    assert post.media[0].url == SIGNED.format("a.jpeg")
+    # The attachment names are unchanged: every file name, photos included.
+    assert post.attachments == (
+        "IMG_2031.JPEG",
+        "brief.pdf",
+        "scan",
+        "foto.webp",
+        "notulen",
+        "klas.GIF",
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "full_path", "kind"),
+    [
+        ("foto.jpg", None, MEDIA_KIND_IMAGE),
+        ("FOTO.JPG", None, MEDIA_KIND_IMAGE),
+        ("foto.Jpeg", None, MEDIA_KIND_IMAGE),
+        ("plaatje.png", None, MEDIA_KIND_IMAGE),
+        ("animatie.gif", None, MEDIA_KIND_IMAGE),
+        ("modern.WebP", None, MEDIA_KIND_IMAGE),
+        ("map/foto.jpg", None, MEDIA_KIND_IMAGE),
+        ("brief.pdf", "https://cdn.example.test/x/foto.jpg", MEDIA_KIND_OTHER),
+        ("foto.heic", "https://cdn.example.test/x/foto.jpg", MEDIA_KIND_OTHER),
+        ("foto.jpg.pdf", None, MEDIA_KIND_OTHER),
+        ("scan", "https://cdn.example.test/x/scan.jpg?sig=1", MEDIA_KIND_IMAGE),
+        ("scan", "https://cdn.example.test/x/SCAN.JPG", MEDIA_KIND_IMAGE),
+        ("scan", "https://cdn.example.test/x/scan%2Ewebp", MEDIA_KIND_IMAGE),
+        ("scan", "https://cdn.example.test/x/scan", MEDIA_KIND_OTHER),
+        ("scan", "https://cdn.example.test/foto.jpg/download", MEDIA_KIND_OTHER),
+        ("scan", "https://[kapot/x.jpg", MEDIA_KIND_OTHER),
+        ("scan", None, MEDIA_KIND_OTHER),
+        ("scan", 42, MEDIA_KIND_OTHER),
+        ("schoolreis.2026", "https://cdn.example.test/x/abc.webp", MEDIA_KIND_IMAGE),
+        ("foto.", "https://cdn.example.test/x/abc.png", MEDIA_KIND_IMAGE),
+        (".jpg", None, MEDIA_KIND_OTHER),
+        ("foto.toolongext", "https://cdn.example.test/x/abc.gif", MEDIA_KIND_IMAGE),
+    ],
+)
+def test_media_kind(name: str, full_path: Any, kind: str) -> None:
+    """A photo by the extension of its name; only without a usable one by its address."""
+    assert media_kind(name, full_path) == kind
+
+
+@pytest.mark.parametrize(
+    "full_path",
+    [
+        "http://cdn.example.test/private-a.jpg",
+        "https://127.0.0.1/private-a.jpg",
+        "https://[::1]/private-a.jpg",
+        "https://nas.local/private-a.jpg",
+        "https://intranet/private-a.jpg",
+        "https://cdn.example.test:8443/private-a.jpg",
+        "https://private-user:private-pw@cdn.example.test/a.jpg",
+        "  ",
+        "",
+        None,
+        42,
+        ["https://cdn.example.test/private-a.jpg"],
+    ],
+)
+def test_parse_post_media_without_a_usable_address(full_path: Any) -> None:
+    """A photo whose address breaks the media rules (or is missing) keeps its place, without url."""
+    post = parse_post(post_json(media=[{"fileName": "foto.jpg", "fullPath": full_path}]))
+    assert post.media == (Media(0, "foto.jpg", "", MEDIA_KIND_IMAGE),)
+    assert "private-" not in repr(post)
+
+
+def test_media_address_stays_out_of_repr() -> None:
+    """repr() and str() of a post, its media tuple and an item never show the address."""
+    post = parse_post(post_json(media=[{"fileName": "foto.jpg", "fullPath": SIGNED.format("f")}]))
+    assert post.media[0].url == SIGNED.format("f")
+    for text in (repr(post), str(post), repr(post.media), str(post.media[0])):
+        assert "private-" not in text
+        assert "cdn.example.test" not in text
+        assert "foto.jpg" in text
+
+
+def test_media_is_frozen_and_survives_unusable_lists() -> None:
+    """Media items are immutable; a ``media`` value that is not a list gives no items."""
+    item = Media(0, "foto.jpg", SIGNED.format("f"), MEDIA_KIND_IMAGE)
+    with pytest.raises(FrozenInstanceError):
+        item.url = ""  # type: ignore[misc]
+    for value in ({"fileName": "foto.jpg"}, "private-text", 3, None):
+        post = parse_post(post_json(media=value))
+        assert post.media == ()
+        assert post.attachments == ()
+
+
+def test_media_names_are_cleaned_like_attachment_names() -> None:
+    """Whitespace collapses and half an emoji becomes U+FFFD, as in ``bijlagen``."""
+    post = parse_post(post_json(media=[{"fileName": "  foto \ud83d .jpg ", "fullPath": None}]))
+    assert post.media[0].name == "foto \ufffd .jpg"
+    assert post.attachments == ("foto \ufffd .jpg",)
+    assert post.media[0].kind == MEDIA_KIND_IMAGE
