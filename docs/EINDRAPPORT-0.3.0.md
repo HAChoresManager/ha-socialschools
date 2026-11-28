@@ -317,7 +317,11 @@ Synthetische gegevens; adressen op `cdn.example.test` met de marker `private-`.
   - Python 3.12.3: `py_compile` van de pure modules, `images.py`, de probe en
     `scripts/release.py` slaagt, net als `scripts/probe.py --check` met alleen aiohttp;
   - `scripts/release.py` vindt de sectie `0.3.0` in de CHANGELOG.
-- hassfest en de HACS-validatie draaien in de CI op de pull request.
+- **CI op de pull request is groen.** hassfest en HACS slagen, CodeQL ook. De job `tests`
+  draait Python 3.12.16 en 3.14.10 en slaagt helemaal: de compileerstap met Python 3.12 (nu ook
+  `media.py` en `images.py`), `probe.py --check` met alleen aiohttp, `ruff check` en
+  **1410 tests**, net als lokaal. Omdat `tests/test_images.py` Pillow bovenaan importeert, laat
+  dat ook zien dat Pillow daar beschikbaar was.
 - Na de merge maakt de bestaande workflow de tag `v0.3.0` en de release; daarna bijwerken via HACS.
 
 ## 7. Onafhankelijke review
