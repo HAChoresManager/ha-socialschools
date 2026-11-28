@@ -606,7 +606,8 @@ Wat de uitkomst betekent:
   aangemeld (en elk ondertekend pad, zolang het geldig is) kan de foto's van de berichten
   opvragen, net als de berichtteksten in de attributen.
 - De integratie praat uitsluitend met `login.socialschools.eu` en `api.socialschools.eu` over
-  HTTPS en volgt daar geen redirects; voor een foto daarnaast met de host in `fullPath`, alleen
+  HTTPS en volgt daar geen redirects; voor een foto daarnaast met de host in `fullPath` (in de
+  praktijk `media.socialschools.eu`, gezien op 28 november 2026), alleen
   over HTTPS op de standaardpoort, alleen als dat een gewone openbare hostnaam is (geen
   IP-adres, `localhost` of lokale naam als `.local`, `.lan`, `.internal`, `.home` of
   `.home.arpa`), en hooguit drie redirects die elk aan dezelfde regels moeten voldoen.

@@ -366,3 +366,46 @@ correct. Wel noemde hij een grens van de regels zelf: die kijken alleen naar de 
 openbare naam die naar een privé-adres wijst, wordt dus niet geweigerd. Het effect blijft beperkt
 tot een TLS-handdruk op poort 443, die een interne dienst voor die naam niet kan afronden. Dat
 staat nu in DESIGN §19.
+
+## 8. Uitkomst van de live probe (28 november 2026)
+
+Martijn draaide `--media-vorm` op de NUC, met de branch van deze pull request. De regels voor
+de foto's:
+
+```text
+Media-vorm: 4 van 20 berichten met media, 14 media-items
+Velden van het eerste media-item (media[0]): fileName (str), fullPath (str), id (int), order (int), originalPath (null), printPath (null), status (int), thumb_md (str), thumb_sm (str), type (int)
+Schema en host van fullPath: https, media.socialschools.eu
+Queryparameters (alleen namen): Expires, Hash-Algorithm, Key-Pair-Id, Signature, response-content-disposition
+Nog geldig (minuten): 91 (volgens expires)
+Toegestaan door de regels van de integratie: ja
+GET zonder Authorization en cookies: status 200, Content-Type image/jpeg, 156565 bytes, type volgens de eerste bytes: jpeg
+Ander fullPath in het detail (communityposts/{id}): nee
+```
+
+Wat dat betekent:
+
+- **Het adres mag.** `fullPath` is een ondertekend CloudFront-adres (`Expires`, `Key-Pair-Id`,
+  `Signature`, `Hash-Algorithm`) op `media.socialschools.eu`, een host van Social Schools zelf.
+  De regels van de integratie staan het toe.
+- **Ophalen werkt zonder token en zonder cookies.** Het antwoord is 200 met een echte JPEG van
+  ongeveer 150 KB, ruim binnen de grenzen. De probe gebruikt dezelfde verzendfunctie als de
+  integratie en stuurt het adres byte voor byte door, inclusief de gecodeerde
+  `response-content-disposition`. De handtekening klopte, wat de keuze voor dat doorsturen
+  bevestigt: opnieuw coderen had haar kunnen breken.
+- **Geldigheid: ongeveer 90 minuten.** De feed wordt elke 15 minuten opgehaald, dus de adressen
+  uit de feed zijn altijd geldig en kosten geen extra verzoek. Alleen een geopend bericht dat
+  niet meer in de feed staat, kan na anderhalf uur een verlopen adres hebben. Dan haalt de
+  integratie het detail één keer opnieuw op.
+- **Het detail geeft hetzelfde adres als de feed.** Social Schools ondertekent dus per
+  tijdvak, niet bij elk verzoek. Na het verlopen hoort een nieuw detailverzoek een nieuw adres
+  te geven. Geeft het toch hetzelfde adres, dan stopt de integratie meteen met 502, zonder het
+  nog eens op te vragen (bevinding 4 van de review). Omdat de cache naar naam en pad kijkt en
+  niet naar de handtekening, blijven verkleinde foto's geldig als de handtekening verandert.
+- **Geen bestandsnaam naar de browser.** Met `response-content-disposition` stuurt de opslag
+  een bestandsnaam mee in `Content-Disposition`. De view stuurt geen headers van de opslag door,
+  dus die naam bereikt de browser niet.
+- **Niet gebruikt.** `thumb_sm`, `thumb_md`, `type` en `order` heeft de integratie niet nodig;
+  bij foto's van deze grootte levert een kleinere bron niets op.
+
+Er hoeft niets aan de code te veranderen.

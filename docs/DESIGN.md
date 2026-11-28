@@ -1248,6 +1248,20 @@ Budget: the opened post first cuts `tekst` (`_fit_text`), then both sensors drop
 ### Probe
 
 `scripts/probe.py --media-vorm` (§13). The live probe of 8 November 2026 met a post
-without media, so the real field names of a media item, the host of `fullPath`, how
-long an address stays valid and the size of the photos are not confirmed yet; nothing
-above depends on them.
+without media; the one of 28 November 2026 (`--media-vorm`) confirmed the design:
+
+* 4 of 20 feed posts carry media, 14 items. An item has `fileName` (str), `fullPath`
+  (str), `id`, `order`, `status` and `type` (int), `thumb_md` and `thumb_sm` (str), and
+  `originalPath` and `printPath` (null). Only `fileName` and `fullPath` are used.
+* `fullPath` is an https address on `media.socialschools.eu` with the query parameters
+  of a CloudFront signed URL (`Expires`, `Hash-Algorithm`, `Key-Pair-Id`, `Signature`)
+  and `response-content-disposition`; the rules accept it.
+* It stays valid about 90 minutes (`Expires`), against a poll every 15 minutes: feed
+  addresses are always fresh. The detail (`communityposts/{id}`) gives the very same
+  `fullPath` as the feed: addresses are signed per time window, not per request. The
+  identity of the cache (name and path, no query) survives a new signature.
+* One GET without token or cookies, exactly as the integration sends it (the address
+  byte for byte, with its percent-encoded `response-content-disposition`), answered 200
+  with `Content-Type: image/jpeg` and a JPEG of 156 565 bytes. The view never passes
+  the storage service's headers on, so the file name of `response-content-disposition`
+  never reaches the browser.
