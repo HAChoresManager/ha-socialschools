@@ -24,6 +24,11 @@ custom_components/socialschools/
   client.py            PURE: SocialSchoolsClient (GET whitelist, headers, 401 retry)
   models.py            PURE: dataclasses + JSON parsing + date helpers
   textutil.py          PURE: html_to_text, looks_like_html, truncate
+  reading.py           PURE: local read marks per person (§16)
+  children.py          PURE: the kinderen option and the link to the account (§16, §18)
+  media.py             PURE: media address rules and the photo download (§19)
+  images.py            HA-free, Pillow on first use: resizing without metadata (§19)
+  photos.py            HA: the photo view, PhotoStore (downloads, cache) and the fotos attribute (§19)
   coordinator.py       HA: SocialSchoolsCoordinator + new-post detection + Store
   entity.py            HA: SocialSchoolsEntity base (device per school, availability)
   config_flow.py       HA: user / reauth / options flows
@@ -43,7 +48,7 @@ tests/                 pytest (pytest-homeassistant-custom-component)
 ### PURE modules
 
 `const.py`, `errors.py`, `payload.py`, `login.py`, `tokens.py`, `client.py`,
-`models.py` and `textutil.py`:
+`models.py`, `textutil.py`, `reading.py`, `children.py` and `media.py`:
 
 * import nothing from `homeassistant` (directly or indirectly), only the
   standard library, `aiohttp`, `yarl` and `multidict`;
@@ -55,13 +60,16 @@ tests/                 pytest (pytest-homeassistant-custom-component)
   name without executing `__init__.py` (see §13).
 
 A test (`tests/test_pure_modules.py`) imports them in a subprocess with a
-meta-path finder that raises on any `homeassistant` import.
+meta-path finder that raises on any `homeassistant` import.  `images.py` is checked
+separately: no `homeassistant` import, only relative imports of pure modules, and
+Pillow (`PIL`) imported only inside a function, so the module loads (and passes photos
+on unchanged) where Pillow is missing.  The probe never loads it.
 
 ## 2. const.py
 
 ```python
 DOMAIN = "socialschools"
-VERSION = "0.2.2"                       # must equal manifest.json "version" (tested)
+VERSION = "0.3.0"                       # must equal manifest.json "version" (tested)
 USER_AGENT = f"HomeAssistant-SocialSchools/{VERSION}"
 
 OIDC_ISSUER = "https://login.socialschools.eu"
@@ -154,6 +162,14 @@ class UnsupportedLogin(SocialSchoolsError): """Unknown page, unexpected redirect
 class ApiError(SocialSchoolsError):
     """Unexpected HTTP status (4xx other than auth) or invalid JSON. Has `status: int | None`."""
 class RequestNotAllowed(SocialSchoolsError): """Whitelist violation (method, path, host)."""
+
+# 0.3.0, photos (§19); messages never contain the media address or its host
+class MediaError(SocialSchoolsError): """A photo of a post could not be served."""
+class MediaNotAllowed(MediaError): """The address (or a redirect target) breaks the media rules."""
+class MediaExpired(MediaError): """401, 403, 404 or 410 from the storage service."""
+class MediaUnavailable(MediaError): """Timeout, network error, 5xx, too many redirects, anything else."""
+class MediaTooLarge(MediaError): """A body over the download limit."""
+class MediaNotAnImage(MediaError): """Not a JPEG, PNG, GIF or WebP by its first bytes, or unusable."""
 ```
 
 Mapping in the HA layer:
@@ -446,6 +462,13 @@ class Account:
     schools: tuple[School, ...]    # one per role with type == ROLE_TYPE_PARENT, de-duplicated by school id, in API order
 
 @dataclass(frozen=True)
+class Media:                  # 0.3.0 (§19)
+    index: int                # the place of the item in the API's media[] (the view's index)
+    name: str                 # fileName, whitespace-collapsed
+    url: str = field(repr=False)   # fullPath when media.check_media_url accepts it, else ""
+    kind: str                 # "image" or "other" (media_kind)
+
+@dataclass(frozen=True)
 class Post:
     id: int
     title: str                # whitespace-collapsed, may be ""
@@ -455,6 +478,8 @@ class Post:
     author: str               # author.displayName or ""
     comments_count: int
     attachments: tuple[str, ...]   # media[].fileName only (never fullPath)
+    community_ids: tuple[int, ...] = ()   # communities[].id, in order
+    media: tuple[Media, ...] = ()         # media[] items with a fileName, in API order (§19)
 
 @dataclass(frozen=True)
 class SchoolEvent:
@@ -470,6 +495,7 @@ class SchoolEvent:
 def parse_datetime(value: Any, *, assume_tz: tzinfo) -> datetime  # ISO 8601 incl. 'Z'; naive → assume_tz; result aware; year outside 1900..9000 → ValueError
 def parse_account(data: Any) -> Account                            # raises ApiError on missing userProfileId / roles
 def parse_post(data: Mapping) -> Post                              # raises ValueError on missing id/created
+def media_kind(name: str, full_path: Any) -> str                   # "image"/"other", see §19
 def parse_posts_page(data: Any) -> list[Post]                      # values[], invalid items skipped, sorted by created desc then id desc
 def parse_event(data: Mapping, *, tz: tzinfo) -> SchoolEvent
 def parse_events(data: Any, *, tz: tzinfo) -> list[SchoolEvent]    # sorted by start
@@ -631,9 +657,10 @@ MAX_AUTHOR_LENGTH), `geplaatst` (ISO 8601 of `created` in SCHOOL_TIMEZONE),
 `tekst` (truncate(text, MAX_TEXT_LENGTH)), `afgekapt` (bool: text was cut),
 `bijlagen` (the first MAX_ATTACHMENTS file names, each truncated to
 MAX_ATTACHMENT_NAME_LENGTH; duplicates are kept, distinct files may share a
-name), `reacties` (int). After building, drop `bijlagen` entries from the
-end while `len(json.dumps(attrs, ensure_ascii=False).encode()) >
-ATTRIBUTES_BYTE_BUDGET`. `_unrecorded_attributes = frozenset({"tekst", "bijlagen"})`.
+name), `fotos` (0.3.0, §19), `reacties` (int). After building, drop `bijlagen` entries
+from the end while `len(json.dumps(attrs, ensure_ascii=False).encode()) >
+ATTRIBUTES_BYTE_BUDGET`, then `fotos` entries from the end.
+`_unrecorded_attributes = frozenset({"tekst", "bijlagen", "fotos"})`.
 
 **sensor post_count**: state = number of posts with `created >= now - POST_COUNT_WINDOW`
 (within the fetched feed), attribute `berichten`: list of the newest
@@ -697,6 +724,8 @@ themselves are derived in SCHOOL_TIMEZONE by `parse_event`.
 redacting `refresh_token`, `username`, `user_profile_id`, `title`; the
 coordinator part contains only counts, timestamps, school ids, `last_update_success`,
 `consecutive_failures`, `update_interval`. No post or event content, no names.
+Since 0.3.0 also `photo_cache_count`, `photo_cache_bytes`, `photo_downloads_succeeded`
+and `photo_downloads_failed` (numbers only, never an address or a host).
 
 ## 13. scripts/probe.py
 
@@ -742,6 +771,24 @@ content:
   group name equals a community name, and whether `yearClass` equals a community name
   exactly and after collapsing whitespace and case folding. Never names, group names
   or ids.
+
+A third one (0.3.0):
+
+* `--media-vorm`: the number of feed posts with at least one media item and the total
+  number of items; the field names and value types of the first item (`media[0]` of
+  the first post with media, nested objects included); then, for the first item whose
+  name looks like a photo (`models.media_kind`): the scheme and only the host name of
+  its `fullPath`; the names of its query parameters, without values; when one looks
+  like an end time (`se`, `Expires`, `X-Amz-Expires` with `X-Amz-Date`, `exp`, any
+  case) how many minutes the address stays valid; whether `media.check_media_url`
+  accepts it; of one GET as the integration sends it (`media.async_get_media_once`, a
+  session with `aiohttp.DummyCookieJar`, no `Authorization`, no redirects followed;
+  skipped when the rules refuse the address) the status, the media type of
+  `Content-Type`, the number of bytes (read up to MAX_MEDIA_BYTES) and the type by the
+  first bytes (`jpeg`, `png`, `gif`, `webp`, `anders`), and for a redirect whether its
+  target passes the rules; and whether `GET communityposts/{id}` gives another
+  `fullPath` for the same item (`ja`/`nee`/`onbekend`). Never file names, titles,
+  paths, query values or addresses; a failing GET or detail prints only the error class.
 
 ## 14. Tests
 
@@ -841,6 +888,26 @@ citations taken during development).
   `entity.calendar.calendar.name`, `exceptions.no_parent_role.message`.
   No URLs or HTML inside translation values; placeholders only as `{name}`.
   Every `data_description` key must also exist under `data`.
+* **Photos (0.3.0, §19)**: `HomeAssistantView` (`homeassistant.components.http`, so the
+  manifest has `"dependencies": ["http"]`: hassfest requires it for every import of
+  `homeassistant.components.http`; `http` is not in its `ALLOWED_USED_COMPONENTS`).
+  `requires_auth = True`; the auth middleware accepts a bearer token or, for GET/HEAD,
+  an `authSig` query parameter made by `async_sign_path`/`auth/sign_path` whose claims
+  `path` and `params` must equal the request's path and its other query parameters
+  (http/auth.py), so a signature covers one photo in one size. Views cannot be removed:
+  registered once in `async_setup`. Every 401 goes through the ban middleware
+  (`process_wrong_login`: a warning, a persistent notification, and with
+  `login_attempts_threshold` a ban of the remote address), as for every view.
+  The shared session of `async_get_clientsession` is an `aiohttp.ClientSession` without
+  a `cookie_jar` argument, i.e. with aiohttp's default `CookieJar` (helpers/aiohttp_client.py
+  `_async_create_clientsession`); the photos use
+  `async_create_clientsession(hass, cookie_jar=aiohttp.DummyCookieJar())`, which shares
+  the connector and is detached when the entry unloads. Pillow is a requirement of Home
+  Assistant itself (`Pillow==12.3.0` in its `requirements.txt`); hassfest refuses such a
+  package in the `requirements` of a custom integration ("is a dependency of Home
+  Assistant itself"), so the manifest lists none. `entry.async_create_background_task`
+  tasks are cancelled and awaited when the entry unloads (config_entries.py
+  `_async_process_on_unload`).
 * **Tests** (pytest-homeassistant-custom-component 0.13.375): the plugin's
   `hass` fixture runs with language `en`, time zone `US/Pacific`; set
   `hass.config.language = "nl"` **before** `hass.config_entries.async_setup`
@@ -1012,3 +1079,189 @@ group name of the child equals a `communities[].name` for 16 of the 20 feed post
   do. The store holds no names; diagnostics show `child_count` (option lines) and
   `account_child_count` (children with groups); log lines carry counts and the entry
   id only.
+
+## 19. Version 0.3.0: photos of posts on dashboards
+
+The photos attached to a post are shown on dashboards. Decided with the owner: the
+integration may use `fullPath` to fetch a photo itself and pass it on through Home
+Assistant (until 0.2.2 only file names were used). The address at Social Schools never
+leaves the integration: not in attributes, log lines, error messages, diagnostics or
+the answer to the browser. Still read-only: no new API paths, no writes. A photo is
+fetched only when a dashboard asks for it and is kept in memory only.
+
+### models.py
+
+`Media(index, name, url, kind)` and `Post.media` (§7). `parse_post` collects the items
+of `media[]` in API order; an item that is not an object or has no `fileName` is
+skipped, as for `attachments`, and every other item keeps its API position in `index`
+(so a skipped item never shifts the ones after it). `url` is the stripped `fullPath`
+when `media.check_media_url` accepts it, else `""`. `kind` (`media_kind`) is `"image"`
+when the name ends in `.jpg`, `.jpeg`, `.png`, `.gif` or `.webp` (any case); only a name
+without a usable extension (one to five letters and digits after the last dot of a
+non-empty stem, not all digits) falls back to the extension of the decoded path of
+`fullPath`; otherwise `"other"`. `attachments` is unchanged.
+
+### media.py (PURE)
+
+```python
+def parse_media_url(value: str) -> URL          # as received; MediaNotAllowed when unusable
+def check_media_url(url: str | URL) -> URL      # the rules below, else MediaNotAllowed
+def is_allowed_media_url(value: str) -> bool
+def sniff_image_type(data: bytes) -> str | None # image/jpeg|png|gif|webp by the first bytes
+def media_request_headers(user_agent=USER_AGENT) -> dict[str, str]  # User-Agent, Accept only
+@dataclass(frozen=True)
+class MediaResponse: status, content_type, location (repr=False), body (repr=False), too_large
+async def async_get_media_once(session, url: URL, *, max_bytes, read_any_status=False,
+                               user_agent=USER_AGENT) -> MediaResponse
+async def fetch_media(session, url: str, *, max_bytes: int, timeout: float,
+                      user_agent=USER_AGENT) -> tuple[str, bytes]
+```
+
+* An address made of URL characters only is parsed with `encoded=True`, so it is
+  requested byte for byte as received (a signature keeps its percent-encoding); any
+  other address is quoted by yarl. At most MAX_MEDIA_URL_LENGTH (8192) characters.
+  yarl splits the host part lazily (a malformed port such as `:abc` or `:99999`, or a
+  host such as `[::1]@`, fails only when it is read, with ValueError or IndexError), so
+  `parse_media_url` and `check_media_url` read scheme, host, port, user info and the
+  whole text inside one handler: an address yarl cannot split is MediaNotAllowed, and
+  `check_media_url` raises nothing else. A malformed `fullPath` therefore only empties
+  `Media.url`; it never drops the post or fails the feed page.
+* Rules (`check_media_url`): scheme `https`; no user name or password; port 443
+  (written or not); a host that is a plain public DNS name: not an IP address (v4, v6,
+  with a zone), not `localhost` or a name under it, not ending in (or equal to) `.local`,
+  `.lan`, `.internal`, `.home` or `.home.arpa`, not a single label, every label
+  `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`, at most 253 characters, no trailing dot, and a
+  top-level label of letters only or `xn--…` (this also refuses `127.1`, `0x7f.1`,
+  `1.0x7f`, which resolvers turn into IP addresses).
+* Requests: `GET` with only `User-Agent` (USER_AGENT) and `Accept` (the four image
+  types, `*/*;q=0.1`), `allow_redirects=False`; never an `Authorization`, cookie or
+  school header (the cookie part is the caller's session, see photos.py).
+* `fetch_media`: everything within `asyncio.timeout(timeout)`. 301/302/303/307/308:
+  the `Location` (resolved against the current address) is checked like the first
+  address and requested, at most MAX_MEDIA_REDIRECTS (3) times; a fourth redirect or
+  one without `Location` → MediaUnavailable. 200: the body is read with
+  `payload.async_read_limited` (Content-Length first, then at most limit + 1 bytes);
+  over the limit → MediaTooLarge; the type comes from the first bytes (JPEG `FF D8 FF`,
+  PNG signature, `GIF87a`/`GIF89a`, `RIFF....WEBP`), anything else → MediaNotAnImage.
+  401/403/404/410 → MediaExpired. Any other status, `aiohttp.ClientError` and
+  `TimeoutError` → MediaUnavailable with only the error class in the message, raised
+  outside the handler (nothing chained: aiohttp's messages name the host). Any other
+  exception while requesting (e.g. a ValueError from Home Assistant's redirect check on
+  a malformed `Location`) is MediaUnavailable too; Home Assistant's own refusal of a
+  redirect to a loopback address (`SSRFRedirectError`, raised by its sessions before
+  the integration sees the answer) is MediaNotAllowed. A redirect target that yarl
+  cannot resolve is MediaNotAllowed.
+* The rules look at the name only. A public name that resolves to a private address
+  (a wildcard DNS service, DNS rebinding) is not refused by them; https with
+  certificate verification on port 443 limits such a request to a TLS handshake that
+  an internal service cannot complete for that name.
+
+### images.py (HA-free, Pillow on first use)
+
+`make_variants(data, content_type, sizes=MEDIA_SIZES) -> dict[str, ImageData]` (an
+`ImageData` is `content_type` plus `data`, the bytes kept out of repr()), run in an
+executor job. `MEDIA_SIZES = {"klein": 480, "groot": 1920}` (longest side, never
+enlarged). Pillow is imported inside the function. The image is opened with only the
+decoder of its sniffed type; more than MAX_IMAGE_PIXELS (60 000 000) pixels by its
+header, or Pillow's own `DecompressionBombError`, → MediaNotAnImage (refused, never
+passed on). A JPEG gets `draft(None, <size of the largest variant>)` before decoding.
+`ImageOps.exif_transpose` turns it upright and loads the first frame (GIF, animated
+WebP). A PNG with at least one pixel that is not fully opaque stays PNG (RGBA); this
+includes a transparency key in `info` (a palette entry, or the colour of an RGB or grey
+PNG with a tRNS chunk, which opens as `RGB` or `L`). Everything else becomes RGB JPEG
+(quality JPEG_QUALITY = 82, optimised, progressive) with transparent parts on white;
+16-bit grey is scaled to 8 bits first, and 16-bit grey with a transparency key is
+passed on as it is (the key would not survive the scaling). The largest
+size is made first and every smaller one from the one before it. Before saving,
+`image.info` is emptied (Pillow carries a JPEG comment and a PNG ICC profile and
+transparency over from it) and no `exif`, `icc_profile` or `xmp` is passed: the result
+has no metadata. Without Pillow, or when any decoder step fails, the original is
+returned for every size when it is at most MAX_PASSTHROUGH_BYTES (8 MiB), else
+MediaNotAnImage.
+
+### photos.py (HA): view, PhotoStore, fotos
+
+```text
+GET /api/socialschools/media/{entry_id}/{school_id:\d{1,18}}/{post_id:\d{1,18}}/{index:\d{1,9}}/{size}
+```
+
+`SocialSchoolsMediaView` (`requires_auth = True`, name `api:socialschools:media`),
+registered once from `async_setup`; it looks the entry up at every request
+(`hass.config_entries.async_get_entry`): unknown, of another domain or not LOADED → 404;
+a `size` other than `klein`/`groot` → 404; a path outside the route → aiohttp's 404.
+Then `entry.runtime_data.photos.async_get(school_id, post_id, index, size)`:
+
+* `PhotoStore.photo()`: the post from the feed, the opened post or the `open_bericht`
+  cache (`SocialSchoolsCoordinator.find_post_for_photos`, no request), the item with
+  that `index` that is an image with a `url`; else `PhotoNotFound` → 404.
+* Every key holds the identity of the file at that place (`_identity`: the name and the
+  path of the address, without the signature in the query), so a photo that was
+  removed or replaced never matches the images cached for its place, and a request
+  never joins the download of another file; when a download succeeds, cached images of
+  another file at the same place are dropped. The identity is never logged.
+* The size in the cache → served. Otherwise one download per photo
+  (`entry.async_create_background_task`, so it is cancelled when the entry unloads):
+  concurrent requests for the same photo share it (`asyncio.shield`); at most
+  MAX_CONCURRENT_DOWNLOADS (3) run per entry (a semaphore held during download and
+  resizing). The download is `fetch_media(session, url, max_bytes=MAX_MEDIA_BYTES (25 MiB),
+  timeout=MEDIA_TIMEOUT (60 s))`; on MediaExpired the post is fetched again once
+  (`SocialSchoolsCoordinator.async_fetch_post`: the whitelisted `GET communityposts/{id}`,
+  id checked) under one lock per store, and the photo at the same index is fetched
+  from its new address; a second MediaExpired, a photo gone from the post (or with
+  another name at that place), the very address that just expired (not requested a
+  second time) or a failed detail request ends the download (502). The media of a post
+  fetched again serve every photo of that post for REFRESH_REUSE_SECONDS (60), also to
+  say that an address it still holds is expired, so a page of photos costs at most one
+  detail request per post per minute; at most REFRESHED_POSTS_KEPT (20) posts are
+  remembered.
+  Both sizes are made in one executor job and cached.
+* `ImageCache`: memory only, per entry, MEDIA_CACHE_MAX_BYTES (48 MiB) and
+  MEDIA_CACHE_MAX_ITEMS (200 images; one photo in one size is one image), least
+  recently used out first. `PhotoStore.async_clear` (registered with
+  `entry.async_on_unload`) cancels running downloads and empties the cache and the
+  remembered posts.
+* The downloads use `async_create_clientsession(hass, cookie_jar=aiohttp.DummyCookieJar())`
+  (§15): the shared session keeps cookies.
+* Answer: the bytes with `Content-Type` of the result, `Cache-Control: private,
+  max-age=3600`, `X-Content-Type-Options: nosniff`, no file name. Errors have an empty
+  body and `Cache-Control: no-store`: 404 for PhotoNotFound and MediaNotAllowed, 413
+  MediaTooLarge, 415 MediaNotAnImage, 502 MediaExpired and MediaUnavailable (also a
+  download stopped by an unload).
+* Diagnostics: `cached_count`, `cached_bytes`, `downloads_succeeded`,
+  `downloads_failed` (one per download, a retry after an expired address included).
+  Log lines (debug for a media error, warning for an unexpected one) carry the entry
+  id, school, post and index and the error class and message: never an address or a
+  host.
+
+`photo_items(entry_id, school_id, post)` builds the `fotos` attribute of *Laatste
+bericht* and *Geopend bericht*: one `{"naam", "pad"}` per media item with
+`kind == "image"` and a `url`, in API order, at most MAX_ATTACHMENTS; `naam` cut like
+`bijlagen`; `pad = photo_path(entry_id, school_id, post_id, index)` =
+`/api/socialschools/media/{entry_id}/{school_id}/{post_id}/{index}` without the size,
+only when it matches PHOTO_PATH_PATTERN (`^/api/socialschools/media/[A-Za-z0-9_\-/]{1,160}$`,
+the pattern of the dashboard card), is at most MAX_PHOTO_PATH_LENGTH (185) characters and
+no id is negative. The list is always there (empty without photos) and unrecorded.
+Budget: the opened post first cuts `tekst` (`_fit_text`), then both sensors drop
+`bijlagen` entries from the end and only then `fotos` entries from the end.
+`bijlagen` and `berichten` are unchanged.
+
+### Probe
+
+`scripts/probe.py --media-vorm` (§13). The live probe of 8 November 2026 met a post
+without media; the one of 28 November 2026 (`--media-vorm`) confirmed the design:
+
+* 4 of 20 feed posts carry media, 14 items. An item has `fileName` (str), `fullPath`
+  (str), `id`, `order`, `status` and `type` (int), `thumb_md` and `thumb_sm` (str), and
+  `originalPath` and `printPath` (null). Only `fileName` and `fullPath` are used.
+* `fullPath` is an https address on `media.socialschools.eu` with the query parameters
+  of a CloudFront signed URL (`Expires`, `Hash-Algorithm`, `Key-Pair-Id`, `Signature`)
+  and `response-content-disposition`; the rules accept it.
+* It stays valid about 90 minutes (`Expires`), against a poll every 15 minutes: feed
+  addresses are always fresh. The detail (`communityposts/{id}`) gives the very same
+  `fullPath` as the feed: addresses are signed per time window, not per request. The
+  identity of the cache (name and path, no query) survives a new signature.
+* One GET without token or cookies, exactly as the integration sends it (the address
+  byte for byte, with its percent-encoded `response-content-disposition`), answered 200
+  with `Content-Type: image/jpeg` and a JPEG of 156 565 bytes. The view never passes
+  the storage service's headers on, so the file name of `response-content-disposition`
+  never reaches the browser.

@@ -19,6 +19,7 @@ from .const import (
     ATTR_GROUP,
     ATTR_NEW,
     ATTR_PER_PERSON,
+    ATTR_PHOTOS,
     ATTR_POST_ID,
     ATTR_POSTED,
     ATTR_POSTS,
@@ -51,6 +52,7 @@ from .entity import (
     posted_at,
 )
 from .models import Post
+from .photos import photo_items
 from .textutil import truncate
 
 PARALLEL_UPDATES = 0
@@ -80,6 +82,17 @@ def _attributes_size(attributes: dict[str, Any]) -> int:
     return len(json.dumps(attributes, ensure_ascii=False).encode())
 
 
+def _drop_from_end(attributes: dict[str, Any], *lists: list[Any]) -> None:
+    """Drop entries from the end of each list in turn while the attributes exceed the budget.
+
+    The first list gives way completely before the second loses an entry: ``bijlagen``
+    before ``fotos``.
+    """
+    for entries in lists:
+        while entries and _attributes_size(attributes) > ATTRIBUTES_BYTE_BUDGET:
+            entries.pop()
+
+
 def _fit_text(attributes: dict[str, Any], full_text: str, longest: int) -> None:
     """Cut ``tekst`` to the longest prefix (at most ``longest`` characters) within the budget.
 
@@ -107,7 +120,7 @@ def _fit_text(attributes: dict[str, Any], full_text: str, longest: int) -> None:
 class SocialSchoolsLatestPostSensor(SocialSchoolsEntity, SensorEntity):
     """The newest post of a school: its title as state, text and metadata as attributes."""
 
-    _unrecorded_attributes = frozenset({ATTR_TEXT, ATTR_ATTACHMENTS})
+    _unrecorded_attributes = frozenset({ATTR_TEXT, ATTR_ATTACHMENTS, ATTR_PHOTOS})
 
     @property
     def _latest_post(self) -> Post | None:
@@ -125,10 +138,10 @@ class SocialSchoolsLatestPostSensor(SocialSchoolsEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return the bounded metadata and text of the newest post.
+        """Return the bounded metadata, text and photos of the newest post.
 
-        Every attribute has a length cap; attachments are dropped from the end
-        should the attributes still exceed ATTRIBUTES_BYTE_BUDGET.
+        Every attribute has a length cap; should the attributes still exceed
+        ATTRIBUTES_BYTE_BUDGET, attachment names and then photos are dropped from the end.
         """
         if (post := self._latest_post) is None:
             return None
@@ -137,6 +150,7 @@ class SocialSchoolsLatestPostSensor(SocialSchoolsEntity, SensorEntity):
             truncate(name, MAX_ATTACHMENT_NAME_LENGTH)[0]
             for name in post.attachments[:MAX_ATTACHMENTS]
         ]
+        photos = photo_items(self.coordinator.config_entry.entry_id, self._school_id, post)
         attributes = {
             ATTR_POST_ID: post.id,
             ATTR_GROUP: truncate(", ".join(post.groups), MAX_GROUP_LENGTH)[0],
@@ -145,10 +159,10 @@ class SocialSchoolsLatestPostSensor(SocialSchoolsEntity, SensorEntity):
             ATTR_TEXT: text,
             ATTR_TRUNCATED: truncated,
             ATTR_ATTACHMENTS: attachments,
+            ATTR_PHOTOS: photos,
             ATTR_COMMENTS: post.comments_count,
         }
-        while attachments and _attributes_size(attributes) > ATTRIBUTES_BYTE_BUDGET:
-            attachments.pop()
+        _drop_from_end(attributes, attachments, photos)
         return attributes
 
 
@@ -233,7 +247,7 @@ class SocialSchoolsOpenPostSensor(LocalUpdatesEntity, SensorEntity):
     Opening a post marks nothing as read; the dashboard calls ``markeer_gelezen``.
     """
 
-    _unrecorded_attributes = frozenset({ATTR_TEXT, ATTR_ATTACHMENTS})
+    _unrecorded_attributes = frozenset({ATTR_TEXT, ATTR_ATTACHMENTS, ATTR_PHOTOS})
 
     @property
     def _post(self) -> Post | None:
@@ -253,10 +267,11 @@ class SocialSchoolsOpenPostSensor(LocalUpdatesEntity, SensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
-        """Return the metadata and up to MAX_OPEN_TEXT_LENGTH characters of text, within budget.
+        """Return the metadata, photos and up to MAX_OPEN_TEXT_LENGTH characters of text.
 
         Should the attributes exceed ATTRIBUTES_BYTE_BUDGET, the text is cut further
-        (``afgekapt`` becomes True) and then attachments are dropped from the end.
+        (``afgekapt`` becomes True), then attachment names and then photos are dropped
+        from the end.
         """
         if (post := self._post) is None:
             return None
@@ -265,6 +280,7 @@ class SocialSchoolsOpenPostSensor(LocalUpdatesEntity, SensorEntity):
             truncate(name, MAX_ATTACHMENT_NAME_LENGTH)[0]
             for name in post.attachments[:MAX_ATTACHMENTS]
         ]
+        photos = photo_items(self.coordinator.config_entry.entry_id, self._school_id, post)
         attributes: dict[str, Any] = {
             ATTR_POST_ID: post.id,
             ATTR_GROUP: truncate(", ".join(post.groups), MAX_GROUP_LENGTH)[0],
@@ -274,6 +290,7 @@ class SocialSchoolsOpenPostSensor(LocalUpdatesEntity, SensorEntity):
             ATTR_TEXT: text,
             ATTR_TRUNCATED: truncated,
             ATTR_ATTACHMENTS: attachments,
+            ATTR_PHOTOS: photos,
             ATTR_COMMENTS: post.comments_count,
             **self.read_fields(post),
             ATTR_URL: post_url(post),
@@ -281,6 +298,5 @@ class SocialSchoolsOpenPostSensor(LocalUpdatesEntity, SensorEntity):
         attributes.pop(ATTR_NEW)
         if _attributes_size(attributes) > ATTRIBUTES_BYTE_BUDGET:
             _fit_text(attributes, post.text, len(text))
-        while attachments and _attributes_size(attributes) > ATTRIBUTES_BYTE_BUDGET:
-            attachments.pop()
+        _drop_from_end(attributes, attachments, photos)
         return attributes

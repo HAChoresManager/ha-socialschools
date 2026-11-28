@@ -19,6 +19,7 @@ from .const import CONF_CLIENT_ID, CONF_REFRESH_TOKEN, DOMAIN, STORAGE_KEY_TEMPL
 from .coordinator import SocialSchoolsCoordinator, SocialSchoolsStore
 from .errors import ApiError, CannotConnect, InvalidAuth
 from .models import parse_account, parse_connected_children
+from .photos import async_register_view
 from .services import async_setup_services
 from .tokens import TokenManager
 
@@ -38,8 +39,13 @@ def _create_store(hass: HomeAssistant, entry: SocialSchoolsConfigEntry) -> Store
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the integration's actions (read marks and the opened post)."""
+    """Register the integration's actions and its photo view, once per run.
+
+    The view (``/api/socialschools/media/...``) cannot be removed again; it looks the
+    entry up at every request and answers 404 for an entry that is not loaded.
+    """
     async_setup_services(hass)
+    async_register_view(hass)
     return True
 
 

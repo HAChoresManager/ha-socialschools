@@ -79,6 +79,10 @@ async def test_diagnostics(
             "posts_with_read_marks": 0,
             "open_post_cache_size": 0,
             "schools_with_opened_post": 0,
+            "photo_cache_count": 0,
+            "photo_cache_bytes": 0,
+            "photo_downloads_succeeded": 0,
+            "photo_downloads_failed": 0,
             "schools": [
                 {
                     "school_id": 7,

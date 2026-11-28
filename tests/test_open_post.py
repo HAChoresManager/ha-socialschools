@@ -80,7 +80,10 @@ async def _drop_out_of_feed(
 async def test_newest_post_is_shown_until_one_is_opened(
     hass: HomeAssistant, init_integration: MockConfigEntry
 ) -> None:
-    """Without an opened post the sensor shows the newest post; text and files are unrecorded."""
+    """Without an opened post the sensor shows the newest post; text and files are unrecorded.
+
+    ``fotos`` is there even without photos: it tells a dashboard that photos can be shown.
+    """
     assert hass.states.get(OPEN_ID).state == "Bericht 103"
     assert _attributes(hass) == {
         "post_id": 103,
@@ -92,12 +95,13 @@ async def test_newest_post_is_shown_until_one_is_opened(
         "tekst": "Hallo wereld",
         "afgekapt": False,
         "bijlagen": ["brief.pdf"],
+        "fotos": [],
         "reacties": 1,
         "gelezen_door": [],
         "nog_lezen": [],
         "url": "https://app.socialschools.eu/communityposts/103",
     }
-    assert {"tekst", "bijlagen"} <= SocialSchoolsOpenPostSensor._unrecorded_attributes
+    assert {"tekst", "bijlagen", "fotos"} <= SocialSchoolsOpenPostSensor._unrecorded_attributes
 
 
 async def test_opening_a_feed_post_sends_no_request(
