@@ -36,7 +36,7 @@ def _isoformat(value: datetime | None) -> str | None:
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: SocialSchoolsConfigEntry
 ) -> dict[str, Any]:
-    """Return redacted diagnostics without names, post content or event content."""
+    """Return redacted diagnostics without names, post content, event content or photo addresses."""
     coordinator = entry.runtime_data
     interval = coordinator.update_interval
     return {
@@ -55,6 +55,10 @@ async def async_get_config_entry_diagnostics(
             "posts_with_read_marks": coordinator.read_state.marked_post_count(),
             "open_post_cache_size": coordinator.open_cache_size,
             "schools_with_opened_post": len(coordinator.opened),
+            "photo_cache_count": coordinator.photos.cached_count,
+            "photo_cache_bytes": coordinator.photos.cached_bytes,
+            "photo_downloads_succeeded": coordinator.photos.downloads_succeeded,
+            "photo_downloads_failed": coordinator.photos.downloads_failed,
             "schools": [
                 {
                     "school_id": school_id,

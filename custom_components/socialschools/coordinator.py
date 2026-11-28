@@ -65,6 +65,7 @@ from .models import (
     parse_post,
     parse_posts_page,
 )
+from .photos import PhotoStore
 from .reading import ReadState
 from .textutil import looks_cut
 
@@ -194,6 +195,10 @@ class SocialSchoolsCoordinator(DataUpdateCoordinator[SocialSchoolsData]):
         self._account_failing = False
         self.opened: dict[int, Post] = {}  # per school: the post shown by the opened-post sensor
         self._open_cache: OrderedDict[tuple[int, int], Post] = OrderedDict()
+        # Photos for dashboards (the HTTP view): fetched on request, kept in memory only.
+        self.photos = PhotoStore(
+            hass, entry, find_post=self.find_post_for_photos, fetch_post=self.async_fetch_post
+        )
 
     def children_for(self, school_id: int) -> tuple[Child, ...]:
         """Return the children of a school: those of the account, completed by the option."""
@@ -226,6 +231,31 @@ class SocialSchoolsCoordinator(DataUpdateCoordinator[SocialSchoolsData]):
                 if post.id == post_id:
                     return school_data.school, post
         return None
+
+    def find_post_for_photos(self, school_id: int, post_id: int) -> Post | None:
+        """Return a post of a school whose photos a dashboard may show, without a request.
+
+        The post is looked up in the current feed, in the opened post and in the
+        ``open_bericht`` cache, the places the sensors with a ``fotos`` attribute take
+        their post from.
+        """
+        if (post := self._feed_post(school_id, post_id)) is not None:
+            return post
+        opened = self.opened.get(school_id)
+        if opened is not None and opened.id == post_id:
+            return opened
+        return self._open_cache.get((school_id, post_id))
+
+    async def async_fetch_post(self, school_id: int, post_id: int) -> Post:
+        """Fetch one post with the whitelisted ``GET communityposts/{id}``.
+
+        Raises CannotConnect, ApiError or InvalidAuth, and ValueError when the detail is
+        unusable or belongs to another post.
+        """
+        post = parse_post(await self.client.async_get_post(school_id, post_id))
+        if post.id != post_id:
+            raise ValueError("the detail belongs to another post")
+        return post
 
     def find_earlier_post(self, post_id: int) -> School | None:
         """Return the school whose feed held ``post_id`` before, if this entry knows it.
@@ -296,9 +326,7 @@ class SocialSchoolsCoordinator(DataUpdateCoordinator[SocialSchoolsData]):
         if post is not None:
             self._open_cache.move_to_end(key)
             return post
-        post = parse_post(await self.client.async_get_post(school.id, post_id))
-        if post.id != post_id:
-            raise ValueError("the detail belongs to another post")
+        post = await self.async_fetch_post(school.id, post_id)
         self._open_cache[key] = post
         while len(self._open_cache) > OPEN_POST_CACHE_SIZE:
             self._open_cache.popitem(last=False)

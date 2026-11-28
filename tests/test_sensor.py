@@ -17,6 +17,7 @@ from custom_components.socialschools.const import (
     ATTR_ATTACHMENTS,
     ATTR_AUTHOR,
     ATTR_GROUP,
+    ATTR_PHOTOS,
     ATTR_POST_ID,
     ATTR_POSTS,
     ATTR_SHORT_TEXT,
@@ -90,18 +91,39 @@ async def test_latest_post(hass: HomeAssistant, init_integration: MockConfigEntr
         "tekst": "Hallo wereld",
         "afgekapt": False,
         "bijlagen": ["brief.pdf"],
+        "fotos": [],
         "reacties": 1,
         "friendly_name": "Social Schools · Private School Laatste bericht",
     }
 
 
 async def test_attachment_urls_never_reach_the_state_machine(
-    hass: HomeAssistant, init_integration: MockConfigEntry
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_api: AiohttpClientMocker,
+    api_state: ApiState,
 ) -> None:
-    """Attachments are exposed by file name only; the signed URLs appear in no state at all."""
+    """Attachments by file name, photos by the path of the view; the signed URLs appear nowhere.
+
+    Not the key, not the address itself and not its host, on the latest post, the opened
+    post (both list the photo in ``fotos``) or anywhere else.
+    """
+    api_state.posts[0] = make_post(
+        103, "2026-11-03T08:00:00Z", attachments=("brief.pdf", "IMG_2031.jpeg")
+    )
+    addresses = [item["fullPath"] for item in api_state.posts[0]["media"]]
+    assert all(address.startswith("https://cdn.example.test/") for address in addresses)
+    await setup_integration(hass, mock_config_entry)
     everything = json.dumps([state.as_dict() for state in hass.states.async_all()], default=str)
     assert "brief.pdf" in everything
+    assert "IMG_2031.jpeg" in everything
+    assert "/api/socialschools/media/01SOCIALSCHOOLSTEST/7/103/1" in everything
+    assert _state(hass, LATEST_POST_ID).attributes[ATTR_PHOTOS] == [
+        {"naam": "IMG_2031.jpeg", "pad": "/api/socialschools/media/01SOCIALSCHOOLSTEST/7/103/1"}
+    ]
     assert "fullPath" not in everything
+    for address in addresses:
+        assert address not in everything
     assert "private-signed" not in everything
     assert "cdn.example.test" not in everything
 
@@ -224,12 +246,16 @@ async def test_without_posts(
 
 
 async def test_recorder_exclusions(hass: HomeAssistant, init_integration: MockConfigEntry) -> None:
-    """The text, the attachments and the post list are kept out of the recorder."""
-    assert SocialSchoolsLatestPostSensor._unrecorded_attributes == {ATTR_TEXT, ATTR_ATTACHMENTS}
+    """The text, the attachments, the photos and the post list are kept out of the recorder."""
+    assert SocialSchoolsLatestPostSensor._unrecorded_attributes == {
+        ATTR_TEXT,
+        ATTR_ATTACHMENTS,
+        ATTR_PHOTOS,
+    }
     assert SocialSchoolsPostCountSensor._unrecorded_attributes == {ATTR_POSTS}
     latest_info = _state(hass, LATEST_POST_ID).state_info
     assert latest_info is not None
-    assert {ATTR_TEXT, ATTR_ATTACHMENTS} <= latest_info["unrecorded_attributes"]
+    assert {ATTR_TEXT, ATTR_ATTACHMENTS, ATTR_PHOTOS} <= latest_info["unrecorded_attributes"]
     count_info = _state(hass, POST_COUNT_ID).state_info
     assert count_info is not None
     assert ATTR_POSTS in count_info["unrecorded_attributes"]
