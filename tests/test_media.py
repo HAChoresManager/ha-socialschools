@@ -268,6 +268,11 @@ async def test_a_request_carries_no_credentials() -> None:
         "https://private_cdn.example.test/a.jpg",
         "https://-cdn.example.test/private-a.jpg",
         f"https://{HOST}\\@evil.example.test/private-a.jpg",
+        f"https://{HOST}:abc/private-a.jpg",
+        f"https://{HOST}:99999/private-a.jpg",
+        f"https://{HOST}:443:443/private-a.jpg",
+        "https://[::1]@/private-a.jpg",
+        "https://[::1/private-a.jpg",
         f"https://{HOST}/" + "private-" * 1100,
         "",
     ],
@@ -373,6 +378,9 @@ async def test_more_than_three_redirects_is_unavailable() -> None:
         f"https://{HOST}:8080/private-b.jpg",
         f"https://private-user@{HOST}/b.jpg",
         "https://metadata/private-latest",
+        f"https://{HOST}:99999/private-b.jpg",
+        f"https://{HOST}:abc/private-b.jpg",
+        "https://[::1]@/private-b.jpg",
         "https://cdn.example.test\\@127.0.0.1/private-b.jpg",
     ],
 )
@@ -535,3 +543,27 @@ async def test_a_session_with_a_cookie_jar_would_send_the_cookie(
         await fetch_media(session, str(server.make_url("/first")), max_bytes=LIMIT, timeout=5)
     assert "Cookie" not in seen[0]
     assert "private-session" in seen[1]["Cookie"]
+
+
+async def test_any_other_error_while_requesting_is_unavailable() -> None:
+    """An error aiohttp (or Home Assistant's session) raises outside its own classes, such as a
+    ValueError on a malformed redirect target: MediaUnavailable, only the class kept."""
+    session = FakeSession({PHOTO: Answer(error=ValueError(f"Invalid URL: {PHOTO}"))})
+    with pytest.raises(MediaUnavailable) as excinfo:
+        await _fetch(session)
+    assert "ValueError" in str(excinfo.value)
+    _assert_anonymous(excinfo.value)
+
+
+class SSRFRedirectError(aiohttp.ClientError):
+    """Stand-in with the name of the error Home Assistant's sessions raise for a redirect
+    to a loopback address (helpers/aiohttp_client.py)."""
+
+
+async def test_home_assistant_s_own_redirect_refusal_counts_as_not_allowed() -> None:
+    """Home Assistant refuses a redirect to localhost before the integration sees it: 404, not 502."""
+    error = SSRFRedirectError(f"Redirect from {HOST} to a blocked address is not allowed")
+    session = FakeSession({PHOTO: Answer(error=error)})
+    with pytest.raises(MediaNotAllowed) as excinfo:
+        await _fetch(session)
+    _assert_anonymous(excinfo.value)

@@ -36,6 +36,7 @@ from yarl import URL
 
 from .const import LOCAL_HOST_SUFFIXES, MAX_MEDIA_REDIRECTS, MAX_MEDIA_URL_LENGTH, USER_AGENT
 from .errors import (
+    MediaError,
     MediaExpired,
     MediaNotAllowed,
     MediaNotAnImage,
@@ -71,6 +72,21 @@ _MAX_HOST_LENGTH = 253
 _ENCODED_URL_RE = re.compile(r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.ASCII)
 """An address made of URL characters only: it is sent exactly as received, so the
 percent-encoding of a signature is never changed.  Anything else is quoted by yarl."""
+_SSRF_REDIRECT_ERROR = "SSRFRedirectError"
+"""Home Assistant's sessions refuse a redirect to a loopback or unspecified address
+themselves, with this aiohttp.ClientError (helpers/aiohttp_client.py), before the
+integration sees the answer.  Such a redirect counts as refused by the rules here."""
+
+
+@dataclass(frozen=True)
+class _Parts:
+    """The parts of an address the rules look at."""
+
+    scheme: str
+    host: str | None
+    port: int | None
+    user_info: bool
+    length: int
 
 
 def _refused(reason: str) -> MediaNotAllowed:
@@ -78,20 +94,42 @@ def _refused(reason: str) -> MediaNotAllowed:
     return MediaNotAllowed(f"media address refused: {reason}")
 
 
+def _parts(url: URL) -> _Parts | None:
+    """Return the parts of ``url`` the rules look at, or None when yarl cannot split it.
+
+    yarl splits the host part of an address lazily: a malformed port (``:abc``,
+    ``:99999``) or host (``[::1]@``) fails only when one of them is read, with a
+    ValueError, an IndexError or another error.  Reading them all here keeps that
+    inside one handler, so an odd address is refused instead of breaking a caller
+    (one post, or the whole feed page).
+    """
+    try:
+        return _Parts(
+            scheme=url.scheme,
+            host=url.raw_host,
+            port=url.port,
+            user_info=url.user is not None or url.password is not None,
+            length=len(str(url)),
+        )
+    except Exception:  # whatever yarl raises: the address is unusable
+        return None
+
+
 def parse_media_url(value: str) -> URL:
     """Parse a media address as received, or raise MediaNotAllowed (never echoing it).
 
     An address made of URL characters only is taken as already encoded, so it is
-    requested exactly as the API gave it; any other address is quoted by yarl.
+    requested exactly as the API gave it; any other address is quoted by yarl.  The
+    address is split completely here: one that yarl cannot split is refused.
     """
     if not isinstance(value, str) or not value or len(value) > MAX_MEDIA_URL_LENGTH:
         raise _refused("not a usable address")
     parsed: URL | None
     try:
         parsed = URL(value, encoded=bool(_ENCODED_URL_RE.fullmatch(value)))
-    except (ValueError, TypeError):
+    except Exception:  # yarl raises ValueError, TypeError or IndexError on odd input
         parsed = None  # raised below, outside the handler: yarl's message is not kept
-    if parsed is None:
+    if parsed is None or _parts(parsed) is None:
         raise _refused("not a valid address")
     return parsed
 
@@ -101,18 +139,22 @@ def check_media_url(url: str | URL) -> URL:
 
     The rules: scheme ``https``; no user name or password; the standard port (443,
     written or not); and a host that is a plain public DNS name (see
-    :func:`_check_host`).  A query (the signature) and any path are fine.
+    :func:`_check_host`).  A query (the signature) and any path are fine.  Nothing
+    but MediaNotAllowed is raised, whatever the address.
     """
     parsed = url if isinstance(url, URL) else parse_media_url(url)
-    if len(str(parsed)) > MAX_MEDIA_URL_LENGTH:
+    parts = _parts(parsed)
+    if parts is None:
+        raise _refused("not a valid address")
+    if parts.length > MAX_MEDIA_URL_LENGTH:
         raise _refused("not a usable address")
-    if parsed.scheme != "https":
+    if parts.scheme != "https":
         raise _refused("not https")
-    if parsed.user is not None or parsed.password is not None:
+    if parts.user_info:
         raise _refused("a user name or password in the address")
-    if parsed.port != 443:
+    if parts.port != 443:
         raise _refused("not the standard port")
-    _check_host(parsed.raw_host)
+    _check_host(parts.host)
     return parsed
 
 
@@ -243,7 +285,7 @@ async def fetch_media(
     * MediaNotAnImage: the first bytes are not a JPEG, PNG, GIF or WebP image;
     * MediaUnavailable: a timeout (``timeout`` seconds for everything), a network
       error, a 5xx, a redirect without a target, more than MAX_MEDIA_REDIRECTS
-      redirects, or any other status.
+      redirects, any other status, or any other error while requesting.
 
     The content type comes from the first bytes, never from the header.
     """
@@ -258,8 +300,12 @@ async def fetch_media(
                 if response.status not in REDIRECT_STATUSES:
                     return _outcome(response)
                 target = _redirect_target(target, response.location)
-    except (aiohttp.ClientError, TimeoutError) as err:
-        failure = type(err).__name__  # its text would name the host: only the class is kept
+    except MediaError:
+        raise
+    except Exception as err:  # aiohttp, the time limit, or an answer it cannot handle
+        failure = type(err).__name__  # its text could name the host: only the class is kept
+    if failure == _SSRF_REDIRECT_ERROR:
+        raise _refused("a redirect to a blocked address")
     if failure is not None:
         raise MediaUnavailable(f"media download failed ({failure})")
     raise MediaUnavailable(f"media download failed (more than {MAX_MEDIA_REDIRECTS} redirects)")
@@ -269,7 +315,15 @@ def _redirect_target(current: URL, location: str | None) -> URL:
     """Return the checked target of a redirect, resolved against the current address."""
     if not location:
         raise MediaUnavailable("media download failed (a redirect without a target)")
-    return check_media_url(current.join(parse_media_url(location)))
+    relative = parse_media_url(location)
+    target: URL | None
+    try:
+        target = current.join(relative)
+    except Exception:  # yarl cannot resolve it: refused below, nothing of the error kept
+        target = None
+    if target is None:
+        raise _refused("not a valid address")
+    return check_media_url(target)
 
 
 def _outcome(response: MediaResponse) -> tuple[str, bytes]:

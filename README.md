@@ -274,7 +274,11 @@ GET /api/socialschools/media/{entry_id}/{school_id}/{post_id}/{index}/{klein|gro
 - Het adres bij Social Schools is ondertekend en verloopt na een tijd. Weigert Social Schools
   het (401, 403, 404 of 410), dan haalt de integratie het bericht één keer opnieuw op
   (`GET communityposts/<id>`, hetzelfde leesverzoek als bij `open_bericht`) en probeert ze het
-  nieuwe adres.
+  nieuwe adres. Dat opnieuw opgehaalde bericht geldt een minuut voor alle foto's ervan, zodat
+  een pagina met foto's hooguit één extra verzoek kost.
+- Verdwijnt een foto uit een bericht, of komt er een andere foto op zijn plek, dan geeft Home
+  Assistant hem niet meer, ook niet uit het geheugen: de cache herkent het bestand (naam en
+  opslagplek), niet alleen de plek in de lijst.
 
 | Antwoord | Betekenis |
 |---|---|

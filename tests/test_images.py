@@ -166,6 +166,54 @@ def test_a_png_with_transparency_stays_a_png() -> None:
         _assert_no_metadata(image)
 
 
+@pytest.mark.parametrize(
+    ("mode", "background", "key", "inside"),
+    [
+        ("RGB", (255, 0, 255), (255, 0, 255), (10, 120, 10)),
+        ("L", 0, 0, 200),
+    ],
+)
+def test_a_png_with_a_transparent_colour_stays_a_png(
+    mode: str, background: Any, key: Any, inside: Any
+) -> None:
+    """A colour or grey PNG whose transparency is a colour key (tRNS) keeps it, as PNG.
+
+    Pillow opens it as ``RGB`` or ``L`` with the key in ``info``; it used to become a JPEG
+    showing the key colour (magenta, black) where the image was transparent.
+    """
+    source = Image.new(mode, (600, 400), background)
+    source.paste(inside, (100, 100, 500, 300))
+    buffer = BytesIO()
+    source.save(buffer, "PNG", transparency=key)
+    variants = make_variants(buffer.getvalue(), "image/png")
+    groot = _open(variants["groot"])
+    assert (variants["groot"].content_type, groot.mode, groot.size) == (
+        "image/png",
+        "RGBA",
+        (600, 400),
+    )
+    assert groot.getpixel((10, 10))[3] == 0
+    assert groot.getpixel((300, 200))[3] == 255
+    for image in variants.values():
+        _assert_no_metadata(image)
+
+
+def test_an_unused_transparent_colour_gives_a_jpeg() -> None:
+    """A transparency key that no pixel has: the PNG is opaque and becomes a JPEG."""
+    buffer = BytesIO()
+    Image.new("RGB", (300, 300), (10, 10, 10)).save(buffer, "PNG", transparency=(255, 0, 255))
+    variants = make_variants(buffer.getvalue(), "image/png")
+    assert {image.content_type for image in variants.values()} == {"image/jpeg"}
+
+
+def test_16_bit_grey_with_a_transparent_value_is_passed_on() -> None:
+    """Scaling to 8 bits would lose a 16-bit transparency key: the original goes out."""
+    buffer = BytesIO()
+    Image.new("I;16", (100, 100), 0).save(buffer, "PNG", transparency=0)
+    data = buffer.getvalue()
+    assert make_variants(data, "image/png")["groot"] == ImageData("image/png", data)
+
+
 def test_an_opaque_png_becomes_a_jpeg() -> None:
     """A PNG without transparent pixels (even with an alpha channel) is encoded as JPEG."""
     for mode, colour in (("RGBA", (0, 0, 255, 255)), ("RGB", (0, 0, 255)), ("L", 128)):

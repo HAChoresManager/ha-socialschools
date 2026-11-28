@@ -26,10 +26,15 @@ ruimte liet, heb ik het zo ingevuld:
 - **Een `pad` dat niet past op het patroon van de kaart komt niet in de lijst.** Dat gebeurt
   alleen bij een vreemd entry-id; de ULID's van Home Assistant passen altijd (zie het voorbeeld).
 - **Opnieuw ophalen na een verlopen adres.** Per foto gebeurt dat hooguit één keer, zoals
-  afgesproken. Het opnieuw opgehaalde bericht geldt daarna 60 seconden ook voor de andere foto's
-  van hetzelfde bericht, tenzij het precies het adres bevat dat net verliep. Een pagina met zes
-  verlopen foto's kost zo één detailverzoek in plaats van zes. Er gaat dus nooit méér dan het
-  contract toestaat.
+  afgesproken. Het opnieuw opgehaalde bericht geldt daarna 60 seconden voor alle foto's van dat
+  bericht. Een pagina met zes verlopen foto's kost zo één detailverzoek in plaats van zes.
+  Geeft het opnieuw opgehaalde bericht precies het adres dat net verliep, dan volgt meteen een
+  502, zonder datzelfde adres nog eens op te vragen. Er gaat dus nooit méér dan het contract
+  toestaat.
+- **De cache herkent het bestand, niet alleen de plek.** De sleutel van een cache-item en van
+  een download is de plek (`school_id`, `post_id`, `index`) plus de naam en het opslagpad van het
+  bestand, zonder de handtekening. Verdwijnt een foto of komt er een andere op zijn plek, dan
+  wordt de oude nooit meer gegeven. Zie [7. Onafhankelijke review](#7-onafhankelijke-review).
 
 ## Andere afwijkingen van het brief
 
@@ -52,6 +57,10 @@ ruimte liet, heb ik het zo ingevuld:
   volgt geen redirect.** Bij een 3xx meldt hij wel of de integratie het doel zou toestaan. Hij
   drukt twee regels extra af ("Toegestaan door de regels van de integratie" en, bij een redirect,
   "Doorverwijzing naar een adres dat de integratie toestaat"). Ook die bevatten geen adressen.
+- **Punt 3: een redirect die Home Assistant zelf tegenhoudt, geeft 404.** De sessies van Home
+  Assistant weigeren zelf een redirect naar een loopback-adres (`SSRFRedirectError`), nog voordat
+  de integratie het antwoord ziet. Dat telt als `MediaNotAllowed` (404), net als een redirect die
+  de eigen regels weigeren, en niet als `MediaUnavailable` (502).
 
 ## Samenvatting
 
@@ -63,7 +72,7 @@ ruimte liet, heb ik het zo ingevuld:
 | 4. Verkleinen (`images.py`) | `klein`/`groot` in één executor-job, rechtop, zonder metadata, met bescherming tegen decompressiebommen, met terugval zonder Pillow. |
 | 5. HTTP-view | Volgens het contract; zie hierboven. |
 | 6. Attributen | `fotos` op *Laatste bericht* en *Geopend bericht*, niet in de recorder, binnen het budget. |
-| 7. Tests | 1387 tests groen (was 1122). |
+| 7. Tests | 1410 tests groen (was 1122), waaronder tests voor de vier bevindingen van een onafhankelijke review. |
 | 8. Afronding | Versie 0.3.0, README, DESIGN (§19), CHANGELOG. |
 
 ## 1. Het attribuut `fotos` en de view
@@ -302,7 +311,7 @@ Synthetische gegevens; adressen op `cdn.example.test` met de marker `private-`.
 - CI: `media.py` en `images.py` zijn toegevoegd aan de compileerstap met Python 3.12.
 - Lokaal getest op dezelfde Python als de CI:
   - Python 3.14.6 met Home Assistant 2026.10.4, pytest-homeassistant-custom-component 0.13.375
-    en Pillow 12.3.0: **1387 tests geslaagd** (was 1122), parallel en ook achter elkaar zoals in
+    en Pillow 12.3.0: **1410 tests geslaagd** (was 1122), parallel en ook achter elkaar zoals in
     de CI;
   - `ruff check` schoon, en `ruff format --check` schoon op de code;
   - Python 3.12.3: `py_compile` van de pure modules, `images.py`, de probe en
@@ -310,3 +319,46 @@ Synthetische gegevens; adressen op `cdn.example.test` met de marker `private-`.
   - `scripts/release.py` vindt de sectie `0.3.0` in de CHANGELOG.
 - hassfest en de HACS-validatie draaien in de CI op de pull request.
 - Na de merge maakt de bestaande workflow de tag `v0.3.0` en de release; daarna bijwerken via HACS.
+
+## 7. Onafhankelijke review
+
+Nadat de code af was, heb ik een aparte reviewer (zonder mijn conclusies) naar de foto-code
+laten kijken. Die vond vier echte fouten; ik heb ze alle vier zelf nagespeeld, gerepareerd en met
+tests vastgelegd. Op de code van vóór de reparatie falen die tests (19 stuks), daarna slagen ze.
+
+1. **Een verwijderde foto bleef verschijnen** (privacy). De cache gebruikte alleen de plek
+   (`school`, `bericht`, `index`) als sleutel. Haalde de leerkracht foto A weg (bijvoorbeeld
+   omdat er geen toestemming was), dan schoof foto B naar plek 0, maar gaf de view voor
+   `.../0/klein` nog steeds A uit het geheugen. Doordat elk gebruik een cache-item vooraan zet,
+   bleef dat zo tot een herstart. Nu horen de naam en het opslagpad van het bestand bij de
+   sleutel (`_identity`), ook bij een lopende download. Bij een geslaagde download verdwijnen de
+   beelden van een ander bestand op dezelfde plek uit het geheugen. De identiteit bevat een deel
+   van het adres en komt daarom niet in de logregels.
+2. **Een misvormd `fullPath` kon een bericht of de hele feed laten wegvallen.** yarl leest de
+   host en de poort pas wanneer iemand ze opvraagt. Bij `:abc`, `:99999` of `:443:443` kwam
+   daardoor een `ValueError` uit `parse_post`, en verdween het hele bericht uit de sensoren, het
+   event en de leesadministratie. Bij `[::1]@` ontstond een `IndexError` die de hele ophaalronde
+   liet mislukken. Nu leest `media.py` alle delen binnen één foutafhandeling: zo'n adres wordt
+   geweigerd (`url=""`) en het bericht blijft staan. Ook een redirect met zo'n doel is
+   `MediaNotAllowed`. Elke andere fout tijdens het opvragen is `MediaUnavailable`, met alleen de
+   naam van de fout, en zonder waarschuwing "unexpected" in het log.
+3. **Een PNG met een doorzichtige kleur werd een JPEG met die kleur zichtbaar.** Een RGB- of
+   grijs-PNG met een tRNS-blok heeft de doorzichtige kleur in `info["transparency"]`. Alleen bij
+   palet-PNG's werd daar rekening mee gehouden, zodat er een magenta of zwarte achtergrond
+   verscheen. Nu blijft zo'n PNG een PNG met echte doorzichtigheid. Een 16-bit grijze PNG met
+   zo'n sleutel gaat ongewijzigd door, omdat de sleutel het omzetten naar 8 bits niet overleeft.
+4. **Een adres dat het bericht bleef geven, kostte elke keer een detailverzoek.** Weigert de
+   opslag een adres, en geeft het opnieuw opgehaalde bericht datzelfde adres terug, dan deed
+   elke foto bij elke paginaweergave een GET, een `GET communityposts/{id}` en dezelfde GET
+   nog eens. Drie weergaven van drie foto's kostten zo negen detailverzoeken. Nu volgt bij
+   hetzelfde adres meteen `MediaExpired`, en het opnieuw opgehaalde bericht geldt 60 seconden
+   voor alle foto's van dat bericht. De test met drie weergaven van twee foto's telt nu één
+   detailverzoek en zes GET's.
+
+De reviewer vond geen manier om een geweigerd adres toch op te vragen. aiohttp verbindt met de
+host van precies het gecontroleerde adres, ook bij redirects, en IDN-, punt- en poortvarianten
+worden goed gelezen. Ook lekte het adres nergens, en de gelijktijdigheid en het annuleren werkten
+correct. Wel noemde hij een grens van de regels zelf: die kijken alleen naar de naam. Een
+openbare naam die naar een privé-adres wijst, wordt dus niet geweigerd. Het effect blijft beperkt
+tot een TLS-handdruk op poort 443, die een interne dienst voor die naam niet kan afronden. Dat
+staat nu in DESIGN §19.

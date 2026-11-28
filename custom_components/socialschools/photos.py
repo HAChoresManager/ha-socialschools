@@ -71,7 +71,7 @@ from .errors import (
     SocialSchoolsError,
 )
 from .images import ImageData, make_variants
-from .media import fetch_media
+from .media import fetch_media, parse_media_url
 from .models import Media, Post
 from .textutil import truncate
 
@@ -83,9 +83,11 @@ _LOGGER = logging.getLogger(__name__)
 _PHOTO_PATH_RE = re.compile(PHOTO_PATH_PATTERN, re.ASCII)
 REFRESH_REUSE_SECONDS = 60
 """A post fetched again after an expired address serves the other photos of that post
-for this long, so a page of photos costs one detail request, not one per photo."""
+for this long, so a page of photos costs one detail request, not one per photo; and
+within it an address the post still holds counts as expired without a new request."""
 
-type PhotoKey = tuple[int, int, int]  # school id, post id, index in media[]
+# School id, post id, index in media[] and the identity of the file there (_identity).
+type PhotoKey = tuple[int, int, int, str]
 type FindPost = Callable[[int, int], Post | None]
 type FetchPost = Callable[[int, int], Awaitable[Post]]
 
@@ -133,6 +135,20 @@ def photo_items(entry_id: str, school_id: int, post: Post) -> list[dict[str, str
     return items
 
 
+def _identity(media: Media) -> str:
+    """Return what tells two files at the same place apart: the name and the address path.
+
+    The signature in the query changes with every signing; the path of a stored file does
+    not.  A photo that was removed or replaced therefore never matches the images cached
+    for its place.  The identity holds part of the address: it is never logged or shown.
+    """
+    try:
+        path = parse_media_url(media.url).raw_path
+    except MediaNotAllowed:
+        path = ""
+    return f"{media.name}\n{path}"
+
+
 def _photo_at(media: tuple[Media, ...], index: int) -> Media | None:
     """Return the photo with a usable address at ``index`` of ``media[]``, if there is one."""
     item = next((item for item in media if item.index == index), None)
@@ -173,6 +189,13 @@ class ImageCache:
         ):
             _key, dropped = self._images.popitem(last=False)
             self.bytes -= len(dropped.data)
+
+    def drop_other_files(self, key: PhotoKey) -> None:
+        """Drop the images of another file at the place of ``key`` (removed or replaced)."""
+        place = key[:3]
+        stale = [cached for cached in self._images if cached[0][:3] == place and cached[0] != key]
+        for cached in stale:
+            self.bytes -= len(self._images.pop(cached).data)
 
     def clear(self) -> None:
         """Drop every image."""
@@ -254,7 +277,7 @@ class PhotoStore:
         MediaTooLarge or MediaNotAnImage.
         """
         media = self.photo(school_id, post_id, index)
-        key: PhotoKey = (school_id, post_id, index)
+        key: PhotoKey = (school_id, post_id, index, _identity(media))
         if (cached := self._cache.get((key, size))) is not None:
             return cached
         task = self._downloads.get(key)
@@ -299,7 +322,7 @@ class PhotoStore:
             _LOGGER.debug(
                 "Entry %s: photo %s/%s/%s not served: %s (%s)",
                 self._entry.entry_id,
-                *key,
+                *key[:3],  # never the identity: it holds the path of the address
                 type(err).__name__,
                 err,
             )
@@ -311,11 +334,12 @@ class PhotoStore:
             _LOGGER.warning(
                 "Entry %s: photo %s/%s/%s failed unexpectedly (%s)",
                 self._entry.entry_id,
-                *key,
+                *key[:3],
                 unexpected,
             )
             raise MediaUnavailable(f"photo download failed unexpectedly ({unexpected})")
         self.downloads_succeeded += 1
+        self._cache.drop_other_files(key)
         for size, image in variants.items():
             self._cache.put((key, size), image)
         return variants
@@ -326,7 +350,7 @@ class PhotoStore:
             return await self._async_fetch_url(media.url)
         except MediaExpired:
             pass
-        fresh = await self._async_refreshed_photo(key, media.url)
+        fresh = await self._async_refreshed_photo(key, media)
         return await self._async_fetch_url(fresh.url)  # a second MediaExpired: 502
 
     async def _async_fetch_url(self, url: str) -> tuple[str, bytes]:
@@ -335,28 +359,31 @@ class PhotoStore:
             self._session, url, max_bytes=MAX_MEDIA_BYTES, timeout=MEDIA_TIMEOUT
         )
 
-    async def _async_refreshed_photo(self, key: PhotoKey, expired_url: str) -> Media:
-        """Return the photo from the post as fetched again, at most one detail request at a time.
+    async def _async_refreshed_photo(self, key: PhotoKey, expired: Media) -> Media:
+        """Return the photo at the same place of the post as fetched again.
 
-        A post fetched again within REFRESH_REUSE_SECONDS serves the other photos of that
-        post too, unless it holds the very address that just expired.  A photo that is no
-        longer in the post raises MediaExpired; a failed fetch MediaUnavailable.
+        At most one detail request runs at a time, and a post fetched again serves every
+        photo of that post for REFRESH_REUSE_SECONDS, so a page of photos costs one
+        detail request.  MediaExpired when the photo at that place has another name (it
+        was removed or replaced) or the post holds the very address that just expired
+        (it is not requested a second time); a failed fetch is MediaUnavailable.
         """
-        school_id, post_id, index = key
+        school_id, post_id, index, _identity_of_file = key
         async with self._refresh_lock:
             known = self._refreshed.get((school_id, post_id))
-            fresh = None
             if known is not None and time.monotonic() - known[0] <= REFRESH_REUSE_SECONDS:
-                fresh = _photo_at(known[1], index)
-            if fresh is None or fresh.url == expired_url:
+                media = known[1]
+            else:
                 media = await self._async_fetch_post_media(school_id, post_id)
                 self._refreshed[(school_id, post_id)] = (time.monotonic(), media)
                 self._refreshed.move_to_end((school_id, post_id))
                 while len(self._refreshed) > REFRESHED_POSTS_KEPT:
                     self._refreshed.popitem(last=False)
-                fresh = _photo_at(media, index)
-        if fresh is None:
-            raise MediaExpired("photo no longer in the post")
+        fresh = _photo_at(media, index)
+        if fresh is None or fresh.name != expired.name:
+            raise MediaExpired("photo no longer at this place of the post")
+        if fresh.url == expired.url:
+            raise MediaExpired("post fetched again with the same address")
         return fresh
 
     async def _async_fetch_post_media(self, school_id: int, post_id: int) -> tuple[Media, ...]:

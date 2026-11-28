@@ -598,6 +598,30 @@ async def test_an_expired_address_fetches_the_post_once_more(
     assert storage.requested(media_url(103, 1, NAMES[1], "fresh")) == 1
 
 
+async def test_an_address_the_post_still_gives_costs_one_detail_request(
+    hass: HomeAssistant,
+    photo_entry: MockConfigEntry,
+    api_state: ApiState,
+    storage: Storage,
+    hass_client: ClientSessionGenerator,
+) -> None:
+    """The storage keeps refusing addresses the post, fetched again, still gives.
+
+    No second GET for the same address, and the post fetched again serves the other photo
+    and the next page views for a minute: three views of two photos cost one detail
+    request and one GET per photo per view.
+    """
+    api_state.post_details[103] = photo_post(103)  # the same addresses as the feed
+    for index, name in enumerate(NAMES[:2]):
+        storage.serve(media_url(103, index, name), b"", status=403)
+    client = await hass_client()
+    for _view in range(3):
+        for index in (0, 1):
+            assert (await client.get(view(index=index))).status == 502
+    assert len(api_state.requests_for("/api/v1/communityposts/103")) == 1
+    assert len(storage.requests) == 6
+
+
 async def test_a_second_expiry_answers_502(
     hass: HomeAssistant,
     photo_entry: MockConfigEntry,
@@ -711,6 +735,57 @@ async def test_an_unreadable_photo_is_passed_on(
 
 
 # --- the cache and the lifecycle -------------------------------------------------------------
+
+
+async def test_a_removed_photo_is_never_served_from_the_cache(
+    hass: HomeAssistant,
+    photo_entry: MockConfigEntry,
+    api_state: ApiState,
+    storage: Storage,
+    hass_client: ClientSessionGenerator,
+) -> None:
+    """A photo removed from a post (no consent, say) is never served for its old place.
+
+    Post 103 loses its first photo and the second one moves to place 0: the view serves
+    that second photo for place 0 (one new download), and the images of the removed photo
+    leave the cache.
+    """
+    client = await hass_client()
+    response = await client.get(view(index=0))
+    assert response.status == 200
+    removed = await response.read()
+    store = photo_entry.runtime_data.photos
+    assert store.cached_count == 2
+    changed = photo_post(103, names=NAMES[1:])
+    storage.serve(changed["media"][0]["fullPath"], jpeg(size=(1600, 2400), colour=(20, 20, 220)))
+    api_state.posts[0] = changed
+    await photo_entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert _attributes(hass, LATEST_ID)["fotos"] == [
+        {"naam": "IMG_2032.jpeg", "pad": f"{PREFIX}/103/0"}
+    ]
+    response = await client.get(view(index=0))
+    assert response.status == 200
+    body = await response.read()
+    assert body != removed
+    assert _size_of(body) == (320, 480)  # the other, upright photo
+    assert storage.requested(changed["media"][0]["fullPath"]) == 1
+    assert store.cached_count == 2  # klein and groot of the new photo only
+    assert len(storage.requests) == 2
+
+
+def test_the_image_cache_drops_another_file_at_the_same_place() -> None:
+    """Only the images of the same place with another identity go; others stay."""
+    cache = ImageCache(max_bytes=1000, max_items=10)
+    old, new, other = (7, 103, 0, "a\n/a"), (7, 103, 0, "b\n/b"), (7, 103, 1, "c\n/c")
+    for key in (old, other):
+        for size in ("klein", "groot"):
+            cache.put((key, size), ImageData("image/jpeg", b"x" * 10))
+    cache.drop_other_files(new)
+    assert cache.get((old, "klein")) is None
+    assert cache.get((old, "groot")) is None
+    assert cache.get((other, "klein")) is not None
+    assert (len(cache), cache.bytes) == (2, 20)
 
 
 def test_the_image_cache_keeps_to_its_bounds() -> None:

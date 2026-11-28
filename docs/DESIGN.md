@@ -1120,6 +1120,12 @@ async def fetch_media(session, url: str, *, max_bytes: int, timeout: float,
 * An address made of URL characters only is parsed with `encoded=True`, so it is
   requested byte for byte as received (a signature keeps its percent-encoding); any
   other address is quoted by yarl. At most MAX_MEDIA_URL_LENGTH (8192) characters.
+  yarl splits the host part lazily (a malformed port such as `:abc` or `:99999`, or a
+  host such as `[::1]@`, fails only when it is read, with ValueError or IndexError), so
+  `parse_media_url` and `check_media_url` read scheme, host, port, user info and the
+  whole text inside one handler: an address yarl cannot split is MediaNotAllowed, and
+  `check_media_url` raises nothing else. A malformed `fullPath` therefore only empties
+  `Media.url`; it never drops the post or fails the feed page.
 * Rules (`check_media_url`): scheme `https`; no user name or password; port 443
   (written or not); a host that is a plain public DNS name: not an IP address (v4, v6,
   with a zone), not `localhost` or a name under it, not ending in (or equal to) `.local`,
@@ -1139,7 +1145,16 @@ async def fetch_media(session, url: str, *, max_bytes: int, timeout: float,
   PNG signature, `GIF87a`/`GIF89a`, `RIFF....WEBP`), anything else → MediaNotAnImage.
   401/403/404/410 → MediaExpired. Any other status, `aiohttp.ClientError` and
   `TimeoutError` → MediaUnavailable with only the error class in the message, raised
-  outside the handler (nothing chained: aiohttp's messages name the host).
+  outside the handler (nothing chained: aiohttp's messages name the host). Any other
+  exception while requesting (e.g. a ValueError from Home Assistant's redirect check on
+  a malformed `Location`) is MediaUnavailable too; Home Assistant's own refusal of a
+  redirect to a loopback address (`SSRFRedirectError`, raised by its sessions before
+  the integration sees the answer) is MediaNotAllowed. A redirect target that yarl
+  cannot resolve is MediaNotAllowed.
+* The rules look at the name only. A public name that resolves to a private address
+  (a wildcard DNS service, DNS rebinding) is not refused by them; https with
+  certificate verification on port 443 limits such a request to a TLS handshake that
+  an internal service cannot complete for that name.
 
 ### images.py (HA-free, Pillow on first use)
 
@@ -1151,9 +1166,12 @@ decoder of its sniffed type; more than MAX_IMAGE_PIXELS (60 000 000) pixels by i
 header, or Pillow's own `DecompressionBombError`, → MediaNotAnImage (refused, never
 passed on). A JPEG gets `draft(None, <size of the largest variant>)` before decoding.
 `ImageOps.exif_transpose` turns it upright and loads the first frame (GIF, animated
-WebP). A PNG with at least one pixel that is not fully opaque stays PNG (RGBA);
-everything else becomes RGB JPEG (quality JPEG_QUALITY = 82, optimised, progressive)
-with transparent parts on white; 16-bit grey is scaled to 8 bits first. The largest
+WebP). A PNG with at least one pixel that is not fully opaque stays PNG (RGBA); this
+includes a transparency key in `info` (a palette entry, or the colour of an RGB or grey
+PNG with a tRNS chunk, which opens as `RGB` or `L`). Everything else becomes RGB JPEG
+(quality JPEG_QUALITY = 82, optimised, progressive) with transparent parts on white;
+16-bit grey is scaled to 8 bits first, and 16-bit grey with a transparency key is
+passed on as it is (the key would not survive the scaling). The largest
 size is made first and every smaller one from the one before it. Before saving,
 `image.info` is emptied (Pillow carries a JPEG comment and a PNG ICC profile and
 transparency over from it) and no `exif`, `icc_profile` or `xmp` is passed: the result
@@ -1176,6 +1194,11 @@ Then `entry.runtime_data.photos.async_get(school_id, post_id, index, size)`:
 * `PhotoStore.photo()`: the post from the feed, the opened post or the `open_bericht`
   cache (`SocialSchoolsCoordinator.find_post_for_photos`, no request), the item with
   that `index` that is an image with a `url`; else `PhotoNotFound` → 404.
+* Every key holds the identity of the file at that place (`_identity`: the name and the
+  path of the address, without the signature in the query), so a photo that was
+  removed or replaced never matches the images cached for its place, and a request
+  never joins the download of another file; when a download succeeds, cached images of
+  another file at the same place are dropped. The identity is never logged.
 * The size in the cache → served. Otherwise one download per photo
   (`entry.async_create_background_task`, so it is cancelled when the entry unloads):
   concurrent requests for the same photo share it (`asyncio.shield`); at most
@@ -1184,10 +1207,13 @@ Then `entry.runtime_data.photos.async_get(school_id, post_id, index, size)`:
   timeout=MEDIA_TIMEOUT (60 s))`; on MediaExpired the post is fetched again once
   (`SocialSchoolsCoordinator.async_fetch_post`: the whitelisted `GET communityposts/{id}`,
   id checked) under one lock per store, and the photo at the same index is fetched
-  from its new address; a second MediaExpired, a photo gone from the post or a failed
-  detail request ends the download (502). The media of a post fetched again serve the
-  other photos of that post for REFRESH_REUSE_SECONDS (60), unless they hold the very
-  address that just expired; at most REFRESHED_POSTS_KEPT (20) posts are remembered.
+  from its new address; a second MediaExpired, a photo gone from the post (or with
+  another name at that place), the very address that just expired (not requested a
+  second time) or a failed detail request ends the download (502). The media of a post
+  fetched again serve every photo of that post for REFRESH_REUSE_SECONDS (60), also to
+  say that an address it still holds is expired, so a page of photos costs at most one
+  detail request per post per minute; at most REFRESHED_POSTS_KEPT (20) posts are
+  remembered.
   Both sizes are made in one executor job and cached.
 * `ImageCache`: memory only, per entry, MEDIA_CACHE_MAX_BYTES (48 MiB) and
   MEDIA_CACHE_MAX_ITEMS (200 images; one photo in one size is one image), least

@@ -1588,3 +1588,33 @@ def test_media_names_are_cleaned_like_attachment_names() -> None:
     assert post.media[0].name == "foto \ufffd .jpg"
     assert post.attachments == ("foto \ufffd .jpg",)
     assert post.media[0].kind == MEDIA_KIND_IMAGE
+
+
+@pytest.mark.parametrize(
+    "full_path",
+    [
+        "https://cdn.example.test:abc/private-a.jpg",
+        "https://cdn.example.test:99999/private-a.jpg",
+        "https://cdn.example.test:443:443/private-a.jpg",
+        "https://[::1]@/private-a.jpg",
+        "https://[::1/private-a.jpg",
+        "https://cdn.example.test\\@private/a.jpg",
+    ],
+)
+def test_a_malformed_address_never_drops_the_post(full_path: str) -> None:
+    """yarl fails late on a malformed port or host; the post stays, only without the address.
+
+    Before, such an attachment made ``parse_post`` raise (the whole post was skipped) or
+    raised an IndexError that failed the whole feed page.
+    """
+    page = parse_posts_page(
+        {
+            "values": [
+                post_json(id=2, media=[{"fileName": "foto.jpg", "fullPath": full_path}]),
+                post_json(id=1, created="2026-11-03T10:00:00Z"),
+            ]
+        }
+    )
+    assert [post.id for post in page] == [2, 1]
+    assert page[0].media == (Media(0, "foto.jpg", "", MEDIA_KIND_IMAGE),)
+    assert page[0].attachments == ("foto.jpg",)

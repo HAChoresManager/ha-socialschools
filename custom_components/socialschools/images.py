@@ -100,6 +100,9 @@ def _resized(
             # Decode at 1/2, 1/4 or 1/8 scale when that still covers the largest size.
             source.draft(None, _scaled_size(source.size, largest))
         upright = image_ops.exif_transpose(source)  # loads the first frame; a copy
+    if _is_16_bit_grey(upright) and "transparency" in upright.info:
+        # Scaling to 8 bits would lose the 16-bit transparency key: passed on as it is.
+        raise ValueError("16-bit grey with a transparency key")
     as_png = pillow_format == "PNG" and _has_transparency(upright)
     frame = upright.convert("RGBA") if as_png else _as_rgb(image_module, upright)
     variants: dict[str, ImageData] = {}
@@ -118,26 +121,40 @@ def _scaled_size(size: tuple[int, int], longest: int) -> tuple[int, int]:
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
+def _may_be_transparent(image: Any) -> bool:
+    """Return True when ``image`` can hold transparent pixels.
+
+    An alpha band, or a transparency key in ``info``: a palette entry, but also a colour
+    (an RGB or grey PNG with a tRNS chunk opens as ``RGB`` or ``L`` with the key there).
+    """
+    return image.mode in ("RGBA", "RGBa", "LA", "La", "PA") or "transparency" in image.info
+
+
 def _has_transparency(image: Any) -> bool:
     """Return True when at least one pixel is not fully opaque."""
-    if image.mode in ("RGBA", "LA", "PA") or (image.mode == "P" and "transparency" in image.info):
-        alpha = image.convert("RGBA").getchannel("A")
-        return alpha.getextrema()[0] < 255
-    return False
+    if not _may_be_transparent(image):
+        return False
+    alpha = image.convert("RGBA").getchannel("A")  # applies a transparency key
+    return alpha.getextrema()[0] < 255
+
+
+def _is_16_bit_grey(image: Any) -> bool:
+    """Return True for 32-bit or 16-bit grey (a 16-bit grey PNG opens as ``I;16``)."""
+    return image.mode == "I" or image.mode.startswith("I;16")
 
 
 def _as_rgb(image_module: Any, image: Any) -> Any:
     """Return ``image`` as RGB; transparent parts are put on a white background.
 
-    16-bit grey (a PNG opens as ``I;16``) is scaled to 8 bits first: a plain
-    conversion would clip every value above 255 to white.
+    16-bit grey is scaled to 8 bits first: a plain conversion would clip every value
+    above 255 to white.
     """
-    if image.mode in ("RGBA", "LA", "PA") or (image.mode == "P" and "transparency" in image.info):
+    if _may_be_transparent(image):
         rgba = image.convert("RGBA")
         background = image_module.new("RGB", rgba.size, _WHITE)
         background.paste(rgba, mask=rgba.getchannel("A"))
         return background
-    if image.mode == "I" or image.mode.startswith("I;16"):
+    if _is_16_bit_grey(image):
         image = image.convert("I").point(lambda value: value / 256).convert("L")
     return image if image.mode == "RGB" else image.convert("RGB")
 

@@ -26,7 +26,10 @@ en dit project volgt [Semantic Versioning](https://semver.org/lang/nl/).
   recorder. Hooguit drie downloads tegelijk; twee verzoeken voor dezelfde foto delen één download.
 - Is het ondertekende adres van een foto bij Social Schools verlopen, dan haalt de integratie het
   bericht één keer opnieuw op (`GET communityposts/<id>`, een bestaand leesverzoek) en gebruikt ze
-  het nieuwe adres.
+  het nieuwe adres; dat opnieuw opgehaalde bericht geldt een minuut voor alle foto's ervan.
+- Verdwijnt een foto uit een bericht (of komt er een andere op zijn plek), dan geeft Home
+  Assistant hem niet meer, ook niet uit het geheugen: de cache herkent het bestand, niet alleen de
+  plek.
 - `scripts/probe.py --media-vorm`: hoeveel berichten media hebben, de veldnamen en typen van het
   eerste media-item, en voor de eerste foto het schema en de hostnaam van het adres, de namen van
   de queryparameters, hoe lang het adres nog geldig is, of de regels van de integratie het
