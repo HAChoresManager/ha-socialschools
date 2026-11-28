@@ -258,8 +258,9 @@ GET /api/socialschools/media/{entry_id}/{school_id}/{post_id}/{index}/{klein|gro
   `expires: 3600`) en gebruikt het ondertekende pad als `src`. Een handtekening geldt voor precies
   dat ene pad: niet voor een andere foto en niet voor de andere maat. Een gewone aanmelding met
   een bearer-token werkt ook.
-- `index` is de plek van de foto in de lijst bijlagen van het bericht. Het pad bestaat alleen uit
-  letters, cijfers, `_`, `-` en `/`, heeft geen query en is hooguit 185 tekens lang.
+- `index` is de plek van de foto in de lijst met bijlagen (`media[]`) zoals Social Schools die
+  geeft. Het pad bestaat alleen uit letters, cijfers, `_`, `-` en `/`, heeft geen query en is
+  hooguit 185 tekens lang.
 - Home Assistant haalt de foto op bij Social Schools wanneer de gevraagde maat nog niet in het
   geheugen staat, verkleint hem naar beide maten tegelijk (één download voor `klein` en
   `groot` samen), zet hem rechtop volgens de EXIF-gegevens en haalt alle metadata eruit (geen
